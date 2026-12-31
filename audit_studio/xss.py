@@ -1,10 +1,11 @@
 """Injection Intelligence Engine (XSS / SSRF / Path Traversal / JS execution).
 
 Runs the unified injection payload library against every eligible parameter
-(query parameters such as ``?q=``, form fields, etc.) and records per-case
-outcomes. The library holds 10,000+ genuinely distinct, *executable* probe
-payloads across four categories — real XSS / JS-execution exploits, real
-SSRF probes and real path-traversal sequences.
+using multiple **fuzz delivery vectors** — query string, form body, request
+headers, JSON body, URL path segment and HTTP Parameter Pollution — and
+records per-case outcomes. The library holds 20,000+ genuinely distinct,
+*executable* probe payloads across four categories — real XSS / JS-execution
+exploits, real SSRF probes and real path-traversal sequences.
 
 Reflection / differential observations are recorded as *potential*
 (inconclusive) and never as a confirmed vulnerability on reflection alone: a
@@ -17,10 +18,13 @@ genuine exploit vector that would run if reflected unescaped.
 """
 from __future__ import annotations
 
+import json
 import threading
 import time
+import zlib
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import quote, urlencode
 
 from .config import ScanConfig
 from .models import Endpoint, TestObservation
@@ -77,6 +81,9 @@ COMMON_PARAMS = (
     "source", "cat", "category", "type", "sort", "filter", "s", "q2",
 )
 
+# Header targets probed by the "header" fuzz vector.
+_HEADER_TARGETS = ("User-Agent", "Referer", "X-Forwarded-For", "Cookie")
+
 
 class XssEngine:
     """Injection intelligence engine (XSS + SSRF + path traversal + JS exec)."""
@@ -87,19 +94,87 @@ class XssEngine:
         self._counter_lock = threading.Lock()
 
     # ------------------------------------------------------------------ #
-    def _send(self, ep: Endpoint, param: str, payload: str):
-        client = self.state.client
-        method = "POST" if ep.method.upper() == "POST" else "GET"
-        if method == "GET":
-            for form in ep.forms:
-                if any(f.get("name") == param for f in form.get("fields", [])):
-                    method = (form.get("method") or "GET").upper()
-                    break
-        if method == "POST":
-            return client.request(ep.url, method="POST", data={param: payload})
-        url = add_param(ep.url, param, payload)
-        return client.request(url, method="GET")
+    # Fuzz vector delivery
+    # ------------------------------------------------------------------ #
+    def _send_vector(self, ep: Endpoint, param: str, payload: str,
+                     vector: str) -> Tuple[str, Any]:
+        """Deliver ``payload`` to ``param`` via the named fuzz vector.
 
+        Returns ``(sub_vector_label, Response)``. The ``header`` vector
+        rotates across the four header targets (deterministic per payload)
+        so every case tests one header while the set covers all targets.
+        """
+        client = self.state.client
+        if vector == "query":
+            url = add_param(ep.url, param, payload)
+            return vector, client.request(url, method="GET")
+        if vector == "form":
+            return vector, client.request(ep.url, method="POST",
+                                          data={param: payload})
+        if vector == "header":
+            target = self._header_target(payload)
+            return "header:%s" % target, client.request(
+                ep.url, method="GET", headers={target: payload})
+        if vector == "json":
+            body = json.dumps({param: payload}).encode("utf-8")
+            return vector, client.request(
+                ep.url, method="POST", raw_body=body,
+                headers={"Content-Type": "application/json"})
+        if vector == "path":
+            url = self._inject_path(ep.url, payload)
+            return vector, client.request(url, method="GET")
+        if vector == "hpp":
+            # HTTP Parameter Pollution: send the parameter twice.
+            qs = urlencode([(param, payload), (param, payload)])
+            sep = "&" if "?" in ep.url else "?"
+            return vector, client.request(ep.url + sep + qs, method="GET")
+        # fallback
+        url = add_param(ep.url, param, payload)
+        return vector, client.request(url, method="GET")
+
+    @staticmethod
+    def _header_target(payload: str) -> str:
+        """Deterministically rotate across header targets per payload."""
+        h = zlib.crc32(payload.encode("utf-8", "replace"))
+        return _HEADER_TARGETS[h % len(_HEADER_TARGETS)]
+
+    @staticmethod
+    def _inject_path(url: str, payload: str) -> str:
+        """Append the payload as a new URL path segment."""
+        return url.rstrip("/") + "/" + quote(payload, safe="")
+
+    @staticmethod
+    def _is_json_endpoint(ep: Endpoint) -> bool:
+        ct = (ep.content_type or "").lower()
+        if "json" in ct:
+            return True
+        return ep.path.endswith(".json") or "/api/" in ep.path
+
+    def _applicable_vectors(self, ep: Endpoint, param: str) -> List[str]:
+        """Return the ordered list of fuzz vectors for this endpoint/param.
+
+        The first vector is the *primary* (query for GET endpoints, form for
+        POST endpoints) and runs the full selected library. Remaining vectors
+        are *secondary* and run a capped rotation. ``json`` is only
+        applicable to JSON/API endpoints.
+        """
+        configured = list(self.config.fuzz_vectors)
+        is_post = ep.method.upper() == "POST" or any(
+            (f.get("method") or "GET").upper() == "POST" for f in ep.forms)
+        primary = "form" if is_post else "query"
+        if primary not in configured:
+            configured.insert(0, primary)
+        else:
+            configured.remove(primary)
+            configured.insert(0, primary)
+        secondary = []
+        for v in configured[1:]:
+            if v == "json" and not self._is_json_endpoint(ep):
+                continue
+            secondary.append(v)
+        return [primary] + secondary
+
+    # ------------------------------------------------------------------ #
     def _reflection_status(self, case: Dict[str, str], body: str,
                            content_type: str = "") -> tuple:
         """Classify a single injection case outcome.
@@ -131,7 +206,7 @@ class XssEngine:
             # HTML/XML rendering context. JSON/plain/JS responses are not.
             if not self._is_html_context(content_type):
                 return "executed", True, (
-                    f"canary reflected but response is not an HTML/XML context "
+                    f"payload reflected but response is not an HTML/XML context "
                     f"({content_type or 'unknown'}); not exploitable as {category}"
                 )
             # Confirm only when the *live exploit signature* — the
@@ -166,7 +241,7 @@ class XssEngine:
                 "path traversal sequence reflected; reflection alone does not "
                 "confirm — review response for file-content indicators"
             )
-        return "executed", True, "canary reflected (encoded/observed)"
+        return "executed", True, "payload reflected (encoded/observed)"
 
     @staticmethod
     def _is_html_context(content_type: str) -> bool:
@@ -209,22 +284,22 @@ class XssEngine:
         return raw_payload[start:end]
 
     # ------------------------------------------------------------------ #
-    def _obs(self, ep, param, case, status, executed=False, reflection=None,
-             notes="", evidence="") -> TestObservation:
+    def _obs(self, ep, param, case, status, vector="query", executed=False,
+             reflection=None, notes="", evidence="") -> TestObservation:
         return TestObservation(
             endpoint_url=ep.url, parameter=param, engine="xss",
             case_id=case["id"], case_name=case["name"],
             category=case["category"], status=status, executed=executed,
             reflection=reflection, context=case["context"],
-            evidence=evidence, notes=notes,
+            vector=vector, evidence=evidence, notes=notes,
         )
 
-    def _process_case(self, ep, param, case, counters, sent_box) -> None:
+    def _process_case(self, ep, param, case, vector, counters, sent_box) -> None:
         if self.state.is_cancelled():
             with self._counter_lock:
                 counters["skipped"] += 1
             self.state.add_xss(self._obs(ep, param, case, "skipped",
-                                         notes="scan cancelled"))
+                                         vector=vector, notes="scan cancelled"))
             return
         cap = self.config.max_test_requests_per_endpoint
         # reserve a slot under the lock so the cap is respected across threads
@@ -239,11 +314,12 @@ class XssEngine:
             return
 
         try:
-            resp = self._send(ep, param, case["payload"])
+            _vec_label, resp = self._send_vector(ep, param, case["payload"], vector)
         except Exception as e:  # noqa: BLE001
             with self._counter_lock:
                 counters["failed"] += 1
             self.state.add_xss(self._obs(ep, param, case, "failed",
+                                         vector=vector,
                                          notes=f"request error: {e}"))
             return
 
@@ -252,12 +328,14 @@ class XssEngine:
                 counters["blocked"] += 1
             time.sleep(self.config.rate_limit_pause)
             self.state.add_xss(self._obs(ep, param, case, "blocked",
+                                         vector=vector,
                                          notes="429 Too Many Requests; testing paused"))
             return
         if resp.error and resp.status == 0:
             with self._counter_lock:
                 counters["failed"] += 1
             self.state.add_xss(self._obs(ep, param, case, "failed",
+                                         vector=vector,
                                          notes=f"request error: {resp.error}"))
             return
 
@@ -269,7 +347,7 @@ class XssEngine:
                 counters["inconclusive"] += 1
             else:
                 counters["executed"] += 1
-        obs = self._obs(ep, param, case, status,
+        obs = self._obs(ep, param, case, status, vector=vector,
                         executed=status in ("executed", "inconclusive", "confirmed_observation"),
                         reflection=reflected, notes=notes,
                         evidence=resp.body[:160])
@@ -277,9 +355,10 @@ class XssEngine:
         # Create a real Finding so confirmed vulnerabilities appear in the
         # findings list, dashboards and exported reports.
         if status == "confirmed_observation":
-            self._record_finding(ep, param, case, resp, notes)
+            self._record_finding(ep, param, case, resp, notes, vector)
 
-    def _record_finding(self, ep, param, case, resp, notes: str) -> None:
+    def _record_finding(self, ep, param, case, resp, notes: str,
+                        vector: str = "query") -> None:
         """Record a confirmed injection vulnerability as a Finding."""
         from .models import Finding
         from .normalize import path_of
@@ -299,7 +378,7 @@ class XssEngine:
             "path_traversal": "Canonicalize and validate file paths; reject sequences containing traversal components; use a chroot or allowlisted base directory.",
         }.get(category, "Validate and sanitize user input.")
         evidence = redact_text(resp.body[:200])
-        key = f"inj:{ep.url}:{param}:{category}"
+        key = f"inj:{ep.url}:{param}:{category}:{vector.split(':')[0]}"
         if not self.state.data_leak_seen(key):
             self.state.add_finding(Finding(
                 endpoint_url=ep.url,
@@ -315,12 +394,13 @@ class XssEngine:
                     "parameter": param,
                     "case_id": case["id"],
                     "category": category,
+                    "vector": vector,
                     "path": path_of(ep.url),
                     "notes": notes,
                 },
             ))
             self.state.log_activity(
-                f"CONFIRMED {category} on {path_of(ep.url)} [param={param}]",
+                f"CONFIRMED {category} on {path_of(ep.url)} [param={param} vector={vector}]",
                 "warn",
             )
 
@@ -331,14 +411,27 @@ class XssEngine:
         }
         sent_box = [0]
         workers = max(1, min(self.config.max_concurrency, 16))
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            futures = [pool.submit(self._process_case, ep, param, case, counters, sent_box)
-                       for case in cases]
-            for fut in futures:
-                try:
-                    fut.result()
-                except Exception:  # noqa: BLE001
-                    pass
+        vectors = self._applicable_vectors(ep, param)
+        primary = vectors[0]
+        cap = self.config.fuzz_cases_per_vector
+
+        def _dispatch(vec: str, subset: List[Dict[str, str]]) -> None:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                futures = [pool.submit(self._process_case, ep, param, case, vec, counters, sent_box)
+                           for case in subset]
+                for fut in futures:
+                    try:
+                        fut.result()
+                    except Exception:  # noqa: BLE001
+                        pass
+
+        # Primary vector: full selected library.
+        _dispatch(primary, cases)
+        # Secondary vectors: capped rotation so vector coverage is added
+        # without unbounded request growth.
+        for vec in vectors[1:]:
+            subset = cases if cap <= 0 else cases[:cap]
+            _dispatch(vec, subset)
         return counters
 
     # ------------------------------------------------------------------ #
@@ -388,7 +481,8 @@ class XssEngine:
     def scan(self) -> Dict[str, Any]:
         self.state.set_phase("injection")
         self.state.log_activity(
-            f"Injection Intelligence started ({injection_case_count()} payload library)",
+            f"Injection Intelligence started ({injection_case_count()} payload library, "
+            f"vectors={','.join(self.config.fuzz_vectors)})",
             "info",
         )
         library_size = injection_case_count()

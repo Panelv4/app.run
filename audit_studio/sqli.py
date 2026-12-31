@@ -1,19 +1,26 @@
 """SQL Injection Intelligence Engine.
 
-Passive, non-state-changing analysis: database error recognition, response
-structure differences, boolean-response anomalies and consistency analysis.
-A database error indicator or a response difference is recorded as an
-*inconclusive* observation — never as a confirmed SQL injection vulnerability.
-State-changing verification is restricted to an isolated test application.
+Passive, non-state-changing analysis using multiple **fuzz delivery
+vectors** — query string, form body, request headers, JSON body, URL path
+segment and HTTP Parameter Pollution — against every eligible parameter.
+Database error recognition, response structure differences, boolean-response
+anomalies, time-delay detection and consistency analysis are performed per
+vector. A database error indicator or a response difference is recorded as
+an *inconclusive* observation — never as a confirmed SQL injection
+vulnerability on a differential alone. State-changing verification is
+restricted to an isolated test application.
 """
 from __future__ import annotations
 
+import json
 import time
+import zlib
 from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import quote, urlencode
 
 from .config import ScanConfig
 from .fingerprint import body_fingerprint, error_signature, response_fingerprint
-from .xss import COMMON_PARAMS
+from .xss import COMMON_PARAMS, _HEADER_TARGETS
 from .models import Endpoint, TestObservation
 from .normalize import add_param
 from .redaction import redact_text
@@ -25,30 +32,77 @@ class SqliEngine:
     def __init__(self, state: ScanState, config: ScanConfig):
         self.state = state
         self.config = config
-        self._baselines: Dict[Tuple[str, str], Tuple[int, int, str]] = {}
-        self._baseline_errors: Dict[Tuple[str, str], str] = {}
-        self._baseline_elapsed: Dict[Tuple[str, str], float] = {}
+        self._baselines: Dict[Tuple[str, str, str], Tuple[int, int, str]] = {}
+        self._baseline_errors: Dict[Tuple[str, str, str], str] = {}
+        self._baseline_elapsed: Dict[Tuple[str, str, str], float] = {}
 
     # ------------------------------------------------------------------ #
-    def _send(self, ep: Endpoint, param: str, value: str):
+    # Fuzz vector delivery
+    # ------------------------------------------------------------------ #
+    def _send_vector(self, ep: Endpoint, param: str, value: str,
+                     vector: str) -> Tuple[str, Any]:
         client = self.state.client
-        method = "POST" if ep.method.upper() == "POST" else "GET"
-        if method == "GET":
-            for form in ep.forms:
-                if any(f.get("name") == param for f in form.get("fields", [])):
-                    method = (form.get("method") or "GET").upper()
-                    break
-        if method == "POST":
-            return client.request(ep.url, method="POST", data={param: value})
+        if vector == "query":
+            url = add_param(ep.url, param, value)
+            return vector, client.request(url, method="GET")
+        if vector == "form":
+            return vector, client.request(ep.url, method="POST",
+                                          data={param: value})
+        if vector == "header":
+            target = self._header_target(value)
+            return "header:%s" % target, client.request(
+                ep.url, method="GET", headers={target: value})
+        if vector == "json":
+            body = json.dumps({param: value}).encode("utf-8")
+            return vector, client.request(
+                ep.url, method="POST", raw_body=body,
+                headers={"Content-Type": "application/json"})
+        if vector == "path":
+            url = ep.url.rstrip("/") + "/" + quote(value, safe="")
+            return vector, client.request(url, method="GET")
+        if vector == "hpp":
+            qs = urlencode([(param, value), (param, value)])
+            sep = "&" if "?" in ep.url else "?"
+            return vector, client.request(ep.url + sep + qs, method="GET")
         url = add_param(ep.url, param, value)
-        return client.request(url, method="GET")
+        return vector, client.request(url, method="GET")
 
-    def _baseline(self, ep: Endpoint, param: str) -> Tuple[int, int, str]:
-        key = (ep.url, param)
+    @staticmethod
+    def _header_target(value: str) -> str:
+        h = zlib.crc32(value.encode("utf-8", "replace"))
+        return _HEADER_TARGETS[h % len(_HEADER_TARGETS)]
+
+    @staticmethod
+    def _is_json_endpoint(ep: Endpoint) -> bool:
+        ct = (ep.content_type or "").lower()
+        if "json" in ct:
+            return True
+        return ep.path.endswith(".json") or "/api/" in ep.path
+
+    def _applicable_vectors(self, ep: Endpoint, param: str) -> List[str]:
+        configured = list(self.config.fuzz_vectors)
+        is_post = ep.method.upper() == "POST" or any(
+            (f.get("method") or "GET").upper() == "POST" for f in ep.forms)
+        primary = "form" if is_post else "query"
+        if primary not in configured:
+            configured.insert(0, primary)
+        else:
+            configured.remove(primary)
+            configured.insert(0, primary)
+        secondary = []
+        for v in configured[1:]:
+            if v == "json" and not self._is_json_endpoint(ep):
+                continue
+            secondary.append(v)
+        return [primary] + secondary
+
+    # ------------------------------------------------------------------ #
+    def _baseline(self, ep: Endpoint, param: str, vector: str) -> Tuple[int, int, str]:
+        key = (ep.url, param, vector)
         if key in self._baselines:
             return self._baselines[key]
         try:
-            resp = self._send(ep, param, "")
+            _lbl, resp = self._send_vector(ep, param, "", vector)
             sig = (resp.status, resp.length, body_fingerprint(resp.body))
             self._baseline_errors[key] = error_signature(resp.body)
             self._baseline_elapsed[key] = float(resp.elapsed_ms or 0.0)
@@ -60,117 +114,111 @@ class SqliEngine:
         return sig
 
     # ------------------------------------------------------------------ #
-    def _obs(self, ep, param, case, status, executed=False, notes="",
-             evidence="", reflection=None) -> TestObservation:
+    def _obs(self, ep, param, case, status, vector="query", executed=False,
+             notes="", evidence="", reflection=None) -> TestObservation:
         return TestObservation(
             endpoint_url=ep.url, parameter=param, engine="sqli",
             case_id=case["id"], case_name=case["name"],
             category=case["dimension"], status=status, executed=executed,
             reflection=reflection, context=case["encoding"],
-            evidence=evidence, notes=notes,
+            vector=vector, evidence=evidence, notes=notes,
         )
 
-    def _run_param(self, ep: Endpoint, param: str, cases: List[Dict[str, str]]) -> Dict[str, int]:
-        counters = {
-            "total": len(cases), "executed": 0, "blocked": 0, "skipped": 0,
-            "failed": 0, "inconclusive": 0, "confirmed_observation": 0,
-        }
-        sent = 0
-        baseline = self._baseline(ep, param)
-        for case in cases:
-            if self.state.is_cancelled():
-                counters["skipped"] += 1
-                self.state.add_sqli(self._obs(ep, param, case, "skipped",
-                                             notes="scan cancelled"))
-                continue
-            if self.config.max_test_requests_per_endpoint and sent >= self.config.max_test_requests_per_endpoint:
-                counters["skipped"] += 1
-                self.state.add_sqli(self._obs(ep, param, case, "skipped",
-                                             notes="request cap reached"))
-                continue
-            sent += 1
-            try:
-                resp = self._send(ep, param, case["payload"])
-            except Exception as e:  # noqa: BLE001
-                counters["failed"] += 1
-                self.state.add_sqli(self._obs(ep, param, case, "failed",
-                                             notes=f"request error: {e}"))
-                continue
+    def _run_case(self, ep, param, case, vector, counters, sent, baseline_key) -> None:
+        if self.state.is_cancelled():
+            counters["skipped"] += 1
+            self.state.add_sqli(self._obs(ep, param, case, "skipped",
+                                          vector=vector, notes="scan cancelled"))
+            return
+        if self.config.max_test_requests_per_endpoint and sent[0] >= self.config.max_test_requests_per_endpoint:
+            counters["skipped"] += 1
+            self.state.add_sqli(self._obs(ep, param, case, "skipped",
+                                          vector=vector, notes="request cap reached"))
+            return
+        sent[0] += 1
+        try:
+            _lbl, resp = self._send_vector(ep, param, case["payload"], vector)
+        except Exception as e:  # noqa: BLE001
+            counters["failed"] += 1
+            self.state.add_sqli(self._obs(ep, param, case, "failed",
+                                          vector=vector, notes=f"request error: {e}"))
+            return
 
-            if resp.status == 429:
-                counters["blocked"] += 1
-                time.sleep(self.config.rate_limit_pause)
-                self.state.add_sqli(self._obs(ep, param, case, "blocked",
-                                             notes="429 Too Many Requests; testing paused"))
-                continue
-            if resp.error and resp.status == 0:
-                counters["failed"] += 1
-                self.state.add_sqli(self._obs(ep, param, case, "failed",
-                                             notes=f"request error: {resp.error}"))
-                continue
+        if resp.status == 429:
+            counters["blocked"] += 1
+            time.sleep(self.config.rate_limit_pause)
+            self.state.add_sqli(self._obs(ep, param, case, "blocked",
+                                          vector=vector,
+                                          notes="429 Too Many Requests; testing paused"))
+            return
+        if resp.error and resp.status == 0:
+            counters["failed"] += 1
+            self.state.add_sqli(self._obs(ep, param, case, "failed",
+                                          vector=vector,
+                                          notes=f"request error: {resp.error}"))
+            return
 
-            sig = (resp.status, resp.length, body_fingerprint(resp.body))
-            sig_err = error_signature(resp.body)
-            evidence = redact_text(resp.body[:160])
-            base_key = (ep.url, param)
-            base_err = self._baseline_errors.get(base_key, "")
+        sig = (resp.status, resp.length, body_fingerprint(resp.body))
+        sig_err = error_signature(resp.body)
+        evidence = redact_text(resp.body[:160])
+        base_err = self._baseline_errors.get(baseline_key, "")
 
-            # A database error is only confirmed when it is *new* — present in
-            # the injection response but absent from the baseline. A pre-existing
-            # error in the baseline is not caused by the injection probe and must
-            # not be reported (false positive).
-            if sig_err and sig_err != base_err:
-                status = "confirmed_observation"
-                notes = (
-                    f"database error signature detected ({sig_err}) in response "
-                    "to injection probe, absent from baseline; SQL injection "
-                    "indicator confirmed"
-                )
-                counters["confirmed_observation"] += 1
-            elif sig_err and sig_err == base_err:
-                status = "executed"
-                notes = (
-                    f"database error signature ({sig_err}) also present in "
-                    "baseline response; not caused by injection probe"
-                )
-                counters["executed"] += 1
-            elif self._is_time_based(case) and self._time_delayed(
-                    resp.elapsed_ms, base_key):
-                # Time-based SQLi: a delayed response to a SLEEP/BENCHMARK
-                # payload, absent from the baseline, confirms a time-based
-                # injection indicator. The delay must be both absolute and
-                # proportional to the baseline to avoid false positives.
-                status = "confirmed_observation"
-                notes = (
-                    f"time-based SQLi indicator: response delayed "
-                    f"{resp.elapsed_ms:.0f}ms vs {self._baseline_elapsed.get(base_key, 0.0):.0f}ms "
-                    "baseline for time-delay payload; delay absent from baseline"
-                )
-                counters["confirmed_observation"] += 1
-            elif sig != baseline:
-                status = "inconclusive"
-                notes = (
-                    "response differs from baseline (status/length/body); "
-                    "investigate — not a confirmed vulnerability"
-                )
-                counters["inconclusive"] += 1
-            else:
-                status = "executed"
-                notes = "no observable difference from baseline"
-                counters["executed"] += 1
+        # A database error is only confirmed when it is *new* — present in
+        # the injection response but absent from the baseline. A pre-existing
+        # error in the baseline is not caused by the injection probe and must
+        # not be reported (false positive).
+        if sig_err and sig_err != base_err:
+            status = "confirmed_observation"
+            notes = (
+                f"database error signature detected ({sig_err}) in response "
+                "to injection probe, absent from baseline; SQL injection "
+                "indicator confirmed"
+            )
+            counters["confirmed_observation"] += 1
+        elif sig_err and sig_err == base_err:
+            status = "executed"
+            notes = (
+                f"database error signature ({sig_err}) also present in "
+                "baseline response; not caused by injection probe"
+            )
+            counters["executed"] += 1
+        elif self._is_time_based(case) and self._time_delayed(
+                resp.elapsed_ms, baseline_key):
+            # Time-based SQLi: a delayed response to a SLEEP/BENCHMARK
+            # payload, absent from the baseline, confirms a time-based
+            # injection indicator. The delay must be both absolute and
+            # proportional to the baseline to avoid false positives.
+            status = "confirmed_observation"
+            notes = (
+                f"time-based SQLi indicator: response delayed "
+                f"{resp.elapsed_ms:.0f}ms vs {self._baseline_elapsed.get(baseline_key, 0.0):.0f}ms "
+                "baseline for time-delay payload; delay absent from baseline"
+            )
+            counters["confirmed_observation"] += 1
+        elif sig != self._baselines.get(baseline_key, sig):
+            status = "inconclusive"
+            notes = (
+                "response differs from baseline (status/length/body); "
+                "investigate — not a confirmed vulnerability"
+            )
+            counters["inconclusive"] += 1
+        else:
+            status = "executed"
+            notes = "no observable difference from baseline"
+            counters["executed"] += 1
 
-            self.state.add_sqli(self._obs(ep, param, case, status,
-                                          executed=True, notes=notes,
-                                          evidence=evidence))
-            if status == "confirmed_observation":
-                self._record_finding(ep, param, case, resp, notes, sig_err)
-        return counters
+        self.state.add_sqli(self._obs(ep, param, case, status,
+                                      vector=vector, executed=True,
+                                      notes=notes, evidence=evidence))
+        if status == "confirmed_observation":
+            self._record_finding(ep, param, case, resp, notes, sig_err, vector)
 
-    def _record_finding(self, ep, param, case, resp, notes: str, sig_err: str) -> None:
+    def _record_finding(self, ep, param, case, resp, notes: str,
+                        sig_err: str, vector: str = "query") -> None:
         """Record a confirmed SQL injection indicator as a Finding."""
         from .models import Finding
         from .normalize import path_of
-        key = f"sqli:{ep.url}:{param}"
+        key = f"sqli:{ep.url}:{param}:{vector.split(':')[0]}"
         if self.state.data_leak_seen(key):
             return
         self.state.add_finding(Finding(
@@ -191,12 +239,13 @@ class SqliEngine:
                 "parameter": param,
                 "case_id": case["id"],
                 "error_signature": sig_err,
+                "vector": vector,
                 "path": path_of(ep.url),
                 "notes": notes,
             },
         ))
         self.state.log_activity(
-            f"CONFIRMED SQL injection indicator on {path_of(ep.url)} [param={param}]",
+            f"CONFIRMED SQL injection indicator on {path_of(ep.url)} [param={param} vector={vector}]",
             "warn",
         )
 
@@ -213,7 +262,7 @@ class SqliEngine:
         return any(k in low for k in ("sleep(", "benchmark(", "pg_sleep",
                                       "waitfor", "dbms_pipe"))
 
-    def _time_delayed(self, elapsed_ms, key: Tuple[str, str]) -> bool:
+    def _time_delayed(self, elapsed_ms, key: Tuple[str, str, str]) -> bool:
         """True if the response delay is both absolutely and proportionally
         significant versus the baseline (FP-free time-based confirmation)."""
         base = self._baseline_elapsed.get(key, 0.0) or 0.0
@@ -265,7 +314,10 @@ class SqliEngine:
 
     def scan(self) -> Dict[str, Any]:
         self.state.set_phase("sqli")
-        self.state.log_activity("SQL Injection Intelligence started", "info")
+        self.state.log_activity(
+            f"SQL Injection Intelligence started (vectors={','.join(self.config.fuzz_vectors)})",
+            "info",
+        )
         library_size = sqli_case_count()
         per_param = self.config.sqli_cases_per_param or library_size
         cases = SQLI_CASES[:per_param]
@@ -290,14 +342,31 @@ class SqliEngine:
             if not params:
                 continue
             for param in params:
-                c = self._run_param(ep, param, cases)
-                totals["params"] += 1
-                for k in ("total", "executed", "blocked", "skipped", "failed",
-                          "inconclusive", "confirmed_observation"):
-                    totals[k] += c[k]
+                vectors = self._applicable_vectors(ep, param)
+                cap = self.config.fuzz_cases_per_vector
+                for vec in vectors:
+                    subset = cases if cap <= 0 else cases[:cap]
+                    c = self._run_param(ep, param, subset, vec)
+                    totals["params"] += 1
+                    for k in ("total", "executed", "blocked", "skipped", "failed",
+                              "inconclusive", "confirmed_observation"):
+                        totals[k] += c[k]
         self.state.log_activity(
             f"SQLi Intelligence complete: {totals['params']} param-endpoint "
             f"combos, {totals['executed']} executed, {totals['inconclusive']} inconclusive",
             "info",
         )
         return totals
+
+    def _run_param(self, ep: Endpoint, param: str, cases: List[Dict[str, str]],
+                   vector: str) -> Dict[str, int]:
+        counters = {
+            "total": len(cases), "executed": 0, "blocked": 0, "skipped": 0,
+            "failed": 0, "inconclusive": 0, "confirmed_observation": 0,
+        }
+        sent = [0]
+        baseline_key = (ep.url, param, vector)
+        self._baseline(ep, param, vector)
+        for case in cases:
+            self._run_case(ep, param, case, vector, counters, sent, baseline_key)
+        return counters

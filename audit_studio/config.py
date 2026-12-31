@@ -51,6 +51,13 @@ class ScanConfig:
     rate_limit_pause: float = 3.0   # pause when 429 observed (seconds)
     # 0 = unlimited (honors the full per-parameter case library); >0 caps requests
     max_test_requests_per_endpoint: int = 0
+    # Fuzz delivery vectors applied to every parameter. "query"/"form" use the
+    # full selected library; secondary vectors use a capped rotation so vector
+    # coverage is added without unbounded request growth.
+    fuzz_vectors: tuple = ("query", "form", "header", "json", "path", "hpp")
+    # Cases per secondary fuzz vector (0 = use the full selected library).
+    # A bounded default keeps vector coverage high without unbounded growth.
+    fuzz_cases_per_vector: int = 15
 
     # --- Access control (explicitly authorized test accounts) -----------
     access_accounts: List[Dict[str, str]] = field(default_factory=list)

@@ -94,6 +94,7 @@ class TestObservation:
     executed: bool = False
     reflection: Optional[bool] = None
     context: str = ""
+    vector: str = "query"     # fuzz vector: query/form/header/json/path/hpp
     evidence: str = ""
     notes: str = ""
     started_at: float = field(default_factory=_now)

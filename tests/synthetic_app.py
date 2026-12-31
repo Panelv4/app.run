@@ -18,6 +18,8 @@ ACCOUNT_B = "B"
 _PAGE = """<!DOCTYPE html><html><body>
 <a href="/page2">page2</a>
 <a href="/api/data">data</a>
+<a href="/header">header</a>
+<a href="/echo/test">echo</a>
 <form action="/search" method="GET"><input name="q"></form>
 <form action="/submit" method="POST"><input name="msg"><input type="password" name="pw"></form>
 <script src="/static/app.js"></script>
@@ -135,6 +137,24 @@ class SyntheticHandler(BaseHTTPRequestHandler):
                 self._send(200, "ok")
         elif path == "/notfound":
             self._send(404, "Not Found")
+        elif path == "/header":
+            ua = self.headers.get("User-Agent", "")
+            if _is_sqli(ua):
+                self._send(500, "SQLSTATE 42000: Syntax error in SQL statement near '" + ua + "'",
+                           ctype="text/plain")
+            else:
+                self._send(200, f"<html><body>ua: {ua}</body></html>")
+        elif path.startswith("/echo/"):
+            seg = path[len("/echo/"):]
+            if _is_sqli(seg):
+                self._send(500, "SQLSTATE 42000: Syntax error in SQL statement near '" + seg + "'",
+                           ctype="text/plain")
+            else:
+                self._send(200, f"<html><body>seg: {seg}</body></html>")
+        elif path == "/api/echo":
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length).decode("utf-8", "replace") if length else ""
+            self._send(200, json.dumps({"echo": raw}), ctype="application/json")
         else:
             self._send(404, "Not Found")
 
@@ -144,6 +164,15 @@ class SyntheticHandler(BaseHTTPRequestHandler):
             length = int(self.headers.get("Content-Length", "0"))
             body = self.rfile.read(length).decode("utf-8", "replace") if length else ""
             self._send(200, f"<html><body>submitted {body}</body></html>")
+        elif parts.path == "/search":
+            length = int(self.headers.get("Content-Length", "0"))
+            body = self.rfile.read(length).decode("utf-8", "replace") if length else ""
+            q = parse_qs(body).get("q", [""])[0]
+            if _is_sqli(q):
+                self._send(500, "SQLSTATE 42000: Syntax error in SQL statement near '" + q + "'",
+                           ctype="text/plain")
+            else:
+                self._send(200, f"<html><body>results for {q}</body></html>")
         elif parts.path == "/method":
             self._send(405, "Method Not Allowed")
         else:

@@ -258,14 +258,21 @@ class InjectionFindingTests(unittest.TestCase):
                 break
             time.sleep(0.1)
         try:
-            # XSS: the /search?q= endpoint reflects input unescaped.
+            # Known-vulnerable endpoints in the synthetic app: /search reflects
+            # query/form/hpp input (XSS + SQLi); /header reflects the User-Agent
+            # header (XSS via the header fuzz vector); /echo reflects path input.
+            vuln_paths = ("/search", "/header", "/echo")
+
+            # XSS: the /search?q= endpoint reflects input unescaped, and the
+            # /header endpoint reflects the User-Agent header unescaped.
             xss_findings = [f for f in st.findings("injection")
                             if "XSS" in f.category or "Xss" in f.category]
             self.assertTrue(len(xss_findings) >= 1,
-                            "expected a confirmed XSS finding on /search")
+                            "expected a confirmed XSS finding on a vulnerable endpoint")
             for f in xss_findings:
                 self.assertEqual(f.severity, "high")
-                self.assertIn("search", f.endpoint_url)
+                self.assertTrue(any(p in f.endpoint_url for p in vuln_paths),
+                                f"XSS finding on non-vulnerable endpoint: {f.endpoint_url}")
 
             # SQLi: the /search?q= endpoint emits a DB error signature.
             sqli_findings = [f for f in st.findings("injection")
@@ -276,10 +283,10 @@ class InjectionFindingTests(unittest.TestCase):
                 self.assertEqual(f.severity, "high")
                 self.assertIn("search", f.endpoint_url)
 
-            # No false positive: baseline requests without payloads must NOT
-            # produce injection findings on safe endpoints.
+            # No false positive: injection findings must only appear on the
+            # known-vulnerable endpoints, never on safe endpoints.
             safe = [f for f in st.findings("injection")
-                    if "search" not in f.endpoint_url]
+                    if not any(p in f.endpoint_url for p in vuln_paths)]
             self.assertEqual(len(safe), 0,
                             f"injection findings on non-vulnerable endpoints: {safe}")
         finally:
@@ -350,13 +357,14 @@ class InjectionFalsePositiveTests(unittest.TestCase):
         state = ScanState("s1", ScanConfig(target="http://e.com/"))
         engine = SqliEngine(state, state.config)
         ep = Endpoint(url="http://e.com/x", path="/x")
-        # baseline already contains a DB error
-        engine._baselines[(ep.url, "q")] = (500, 50, "abc")
-        engine._baseline_errors[(ep.url, "q")] = "sql_error"
+        vector = "query"
+        # baseline already contains a DB error (baseline key is per-vector)
+        engine._baselines[(ep.url, "q", vector)] = (500, 50, "abc")
+        engine._baseline_errors[(ep.url, "q", vector)] = "sql_error"
         # injection response has the same error -> must NOT confirm
         case = {"id": "t", "name": "t", "payload": "'", "dimension": "error",
                 "encoding": "raw"}
-        counters = engine._run_param(ep, "q", [case])
+        counters = engine._run_param(ep, "q", [case], vector)
         self.assertEqual(counters["confirmed_observation"], 0)
 
     def test_sqli_not_confirmed_on_stack_trace(self):
@@ -486,3 +494,124 @@ class InjectionCommonParamsTests(unittest.TestCase):
         params = engine.eligible_params(ep) or engine._global_params() or list(COMMON_PARAMS)
         self.assertTrue(params)
         self.assertIn("q", params)
+
+
+
+class FuzzVectorTests(unittest.TestCase):
+    """Verify multi-vector parameter fuzzing and the expanded payload library."""
+
+    @classmethod
+    def setUpClass(cls):
+        from tests.synthetic_app import start_synthetic_server
+        cls.server, cls.base = start_synthetic_server()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+
+    def test_injection_library_expanded_with_advanced_payloads(self):
+        """The injection library must hold 20,000+ cases with advanced vectors."""
+        from audit_studio.payloads import INJECTION_CASES, case_count, category_counts
+        self.assertGreaterEqual(case_count(), 20000,
+                                "injection library must hold 20,000+ cases")
+        for required in ("xss", "ssrf", "path_traversal", "js_execution"):
+            self.assertGreater(category_counts().get(required, 0), 0)
+        raw_all = [c["raw_payload"] for c in INJECTION_CASES
+                   if c["category"] in ("xss", "js_execution")]
+        joined = "\n".join(raw_all)
+        for advanced in ("noscript", "data:text/html", "expression(",
+                         "javascript:", "srcdoc", "svg", "math"):
+            self.assertIn(advanced, joined,
+                          f"missing advanced XSS vector: {advanced}")
+
+    def test_sqli_library_has_advanced_techniques(self):
+        """The SQLi library must span error/boolean/time/stacked/comment/waf."""
+        from audit_studio.sqli_cases import SQLI_CASES, case_count, dimension_counts
+        self.assertGreaterEqual(case_count(), 400)
+        required = {"error_based", "boolean_based", "time_based",
+                    "stacked_query", "comment_bypass", "waf_bypass"}
+        present = set(dimension_counts())
+        for dim in required:
+            self.assertIn(dim, present, f"missing SQLi technique: {dim}")
+        joined = "\n".join(c["raw_payload"] for c in SQLI_CASES)
+        for advanced in ("UNION SELECT", "SLEEP(", "BENCHMARK(",
+                         "EXTRACTVALUE", "pg_sleep", "/**/"):
+            self.assertIn(advanced, joined,
+                          f"missing advanced SQLi payload: {advanced}")
+
+    def test_applicable_vectors_filters_json(self):
+        """The json vector only applies to JSON/API endpoints."""
+        from audit_studio.xss import XssEngine
+        from audit_studio.models import Endpoint
+        state = ScanState("s1", ScanConfig(target="http://e.com/"))
+        engine = XssEngine(state, state.config)
+        html_ep = Endpoint(url="http://e.com/page", path="/page",
+                           content_type="text/html")
+        json_ep = Endpoint(url="http://e.com/api/data", path="/api/data",
+                           content_type="application/json")
+        self.assertNotIn("json", engine._applicable_vectors(html_ep, "q"))
+        self.assertIn("json", engine._applicable_vectors(json_ep, "q"))
+
+    def test_header_vector_rotates_targets(self):
+        """The header vector must rotate across all four header targets."""
+        from audit_studio.xss import XssEngine, _HEADER_TARGETS
+        engine = XssEngine(ScanState("s1", ScanConfig(target="http://e.com/")),
+                           ScanConfig(target="http://e.com/"))
+        seen = set()
+        for i in range(200):
+            seen.add(engine._header_target("payload-%d" % i))
+        self.assertEqual(seen, set(_HEADER_TARGETS))
+
+    def test_fuzz_vectors_exercised_in_scan(self):
+        """A real scan must exercise multiple fuzz delivery vectors."""
+        from audit_studio.config import ScanConfig
+        from audit_studio.scanner import ScanRunner
+        import time
+        cfg = ScanConfig(
+            target=self.base + "/", delay=0.0, timeout=5.0, retries=0,
+            max_concurrency=8, max_pages=20, max_depth=3, rate_limit_pause=0.0,
+            xss_cases_per_param=12, sqli_cases_per_param=12,
+            fuzz_cases_per_vector=6,
+            access_accounts=[{"label": "A", "token": "A"},
+                             {"label": "B", "token": "B"}],
+            controlled_access_test=True,
+        )
+        runner = ScanRunner()
+        st = runner.start(cfg)
+        while runner.is_running():
+            if st.is_cancelled():
+                break
+            time.sleep(0.05)
+        vectors = {o.vector.split(":")[0] for o in st.xss()}
+        self.assertIn("query", vectors)
+        self.assertGreater(len(vectors), 1,
+                           f"expected multiple fuzz vectors, got {vectors}")
+
+    def test_header_vector_confirms_xss(self):
+        """The header fuzz vector must confirm XSS when a header is reflected."""
+        from audit_studio.config import ScanConfig
+        from audit_studio.scanner import ScanRunner
+        import time
+        cfg = ScanConfig(
+            target=self.base + "/", delay=0.0, timeout=5.0, retries=0,
+            max_concurrency=8, max_pages=20, max_depth=3, rate_limit_pause=0.0,
+            xss_cases_per_param=8, sqli_cases_per_param=8,
+            fuzz_cases_per_vector=8,
+            access_accounts=[{"label": "A", "token": "A"},
+                             {"label": "B", "token": "B"}],
+            controlled_access_test=True,
+        )
+        runner = ScanRunner()
+        st = runner.start(cfg)
+        while runner.is_running():
+            if st.is_cancelled():
+                break
+            time.sleep(0.1)
+        header_findings = [f for f in st.findings("injection")
+                           if "header" in f.endpoint_url]
+        self.assertTrue(header_findings,
+                        "expected a confirmed XSS finding via the header vector")
+        for f in header_findings:
+            self.assertEqual(f.details.get("vector", "").split(":")[0],
+                             "header")

@@ -86,6 +86,7 @@ class ScopedHttpClient:
         params: Optional[Dict[str, str]] = None,
         data: Optional[Dict[str, str]] = None,
         headers: Optional[Dict[str, str]] = None,
+        raw_body: Optional[bytes] = None,
         allow_redirects: Optional[bool] = None,
         timeout: Optional[float] = None,
     ) -> Response:
@@ -98,7 +99,9 @@ class ScopedHttpClient:
             url = url + sep + urlencode(params)
 
         body = None
-        if data is not None:
+        if raw_body is not None:
+            body = raw_body
+        elif data is not None:
             body = urlencode(data).encode("utf-8")
 
         req_headers = {
