@@ -173,7 +173,7 @@ const VIEWS = {
     key: "xss", endpoint: "/api/xss", statusFilter: ["executed", "inconclusive", "blocked", "skipped", "failed"],
     columns: [
       { key: "endpoint_url", label: "Endpoint", mono: true }, { key: "parameter", label: "Parameter" },
-      { key: "case_id", label: "Case" }, { key: "category", label: "Context" },
+      { key: "case_id", label: "Case" }, { key: "category", label: "Type", render: (o) => `<span class="badge">${esc(o.category)}</span>` },
       { key: "status", label: "Status", render: (o) => `<span class="badge ${o.status}">${o.status}</span>` },
       { key: "notes", label: "Notes" },
     ],

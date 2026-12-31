@@ -1,0 +1,218 @@
+"""Engine integration tests: coverage, access control, headers, exports,
+cancellation, concurrency, error handling."""
+import unittest
+
+from audit_studio.httpresp import classify_status
+from audit_studio.httpclient import ScopedHttpClient, ScopeError
+from audit_studio.config import ScanConfig
+from audit_studio.scanner import ScanRunner
+from audit_studio.reporting import build_csv, build_html_report, build_json_report
+from tests.helpers import run_scan, start_server_pair
+
+
+class EngineIntegration(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.server, cls.base = start_server_pair()
+        cls.state = run_scan(cls.base)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+
+    # ---- discovery ---------------------------------------------------- #
+    def test_crawler_discovers_endpoints(self):
+        paths = {e.path for e in self.state.endpoints()}
+        for expected in ("/page2", "/api/data", "/search", "/static/app.js",
+                         "/robots.txt", "/sitemap.xml", "/admin", "/config.json"):
+            self.assertIn(expected, paths, f"missing discovered endpoint {expected}")
+
+    def test_js_routes_discovered(self):
+        paths = {e.path for e in self.state.endpoints()}
+        self.assertIn("/api/user/1", paths)
+        self.assertIn("/api/graphql", paths)
+
+    # ---- data leak ---------------------------------------------------- #
+    def test_data_leak_email_and_secret(self):
+        cats = {f.category for f in self.state.findings("data_leak")}
+        self.assertIn("Email Exposure", cats)
+        self.assertIn("Authentication Information", cats)
+        self.assertIn("User-Data Exposure", cats)
+        self.assertIn("Infrastructure Exposure", cats)
+
+    def test_data_leak_evidence_redacted(self):
+        for f in self.state.findings("data_leak"):
+            # no raw credential / full email should appear in evidence
+            self.assertNotIn("AKIAIOSFODNN7EXAMPLE", f.evidence)
+
+    # ---- XSS coverage ------------------------------------------------- #
+    def test_xss_coverage_at_least_100_per_param(self):
+        params = {o.parameter for o in self.state.xss()}
+        self.assertIn("q", params)
+        # every eligible param must have >= 100 distinct cases
+        from collections import Counter
+        cnt = Counter(o.parameter for o in self.state.xss())
+        for param, n in cnt.items():
+            self.assertGreaterEqual(n, 100, f"{param} has {n} cases")
+
+    def test_xss_cases_distinct(self):
+        ids = {o.case_id for o in self.state.xss()}
+        self.assertGreaterEqual(len(ids), 100)
+
+    def test_injection_library_over_10000_cases(self):
+        from audit_studio.payloads import case_count, category_counts
+        self.assertGreaterEqual(case_count(), 10000,
+                               "injection library must hold 10,000+ cases")
+        cats = category_counts()
+        for required in ("xss", "ssrf", "path_traversal", "js_execution"):
+            self.assertGreater(cats.get(required, 0), 0,
+                              f"missing {required} category")
+
+    def test_injection_covers_all_four_categories(self):
+        from collections import Counter
+        cats = Counter(o.category for o in self.state.xss())
+        for required in ("xss", "ssrf", "path_traversal", "js_execution"):
+            self.assertIn(required, cats, f"missing {required} observations")
+
+    def test_xss_reflection_is_inconclusive_not_confirmed(self):
+        reflected = [o for o in self.state.xss() if o.reflection]
+        self.assertTrue(reflected, "expected canary reflection observations")
+        # reflection must never auto-confirm as a vulnerability
+        self.assertEqual(
+            sum(1 for o in reflected if o.status == "confirmed_observation"), 0)
+        self.assertTrue(any(o.status == "inconclusive" for o in reflected))
+
+    def test_xss_skipped_not_counted_executed(self):
+        # blocked/skipped must not be counted as executed
+        for o in self.state.xss():
+            if o.status in ("blocked", "skipped"):
+                self.assertFalse(o.executed)
+
+    # ---- SQLi coverage ------------------------------------------------ #
+    def test_sqli_coverage_at_least_100_per_param(self):
+        from collections import Counter
+        cnt = Counter(o.parameter for o in self.state.sqli())
+        self.assertIn("q", cnt)
+        for param, n in cnt.items():
+            self.assertGreaterEqual(n, 100, f"{param} has {n} cases")
+
+    def test_sqli_error_indicator_inconclusive(self):
+        # a quote probe against /search returns a DB error -> inconclusive, not confirmed
+        quote_cases = [o for o in self.state.sqli()
+                       if o.parameter == "q" and "database error" in (o.notes or "")]
+        self.assertTrue(quote_cases, "expected a database error indicator")
+        self.assertTrue(all(o.status == "inconclusive" for o in quote_cases))
+        self.assertEqual(
+            sum(1 for o in self.state.sqli() if o.status == "confirmed_observation"), 0)
+
+    # ---- HTTP response ------------------------------------------------ #
+    def test_status_classification(self):
+        self.assertEqual(classify_status(200), "ok")
+        self.assertEqual(classify_status(403), "forbidden")
+        self.assertEqual(classify_status(429), "too_many_requests")
+        self.assertEqual(classify_status(500), "server_error")
+
+    def test_http_observations_recorded(self):
+        tests = {o.test_name for o in self.state.http()}
+        self.assertIn("baseline", tests)
+
+    def test_http_anomaly_detected(self):
+        # /search baseline 200 vs HEAD/OPTIONS or param variation differs
+        by_endpoint = {}
+        for o in self.state.http():
+            by_endpoint.setdefault(o.endpoint_url, []).append(o)
+        self.assertTrue(any(len(v) > 1 for v in by_endpoint.values()))
+
+    # ---- access control ---------------------------------------------- #
+    def test_access_control_confirmed_idor(self):
+        obs = [o for o in self.state.access() if o.endpoint_url.endswith("/api/user/1")]
+        self.assertTrue(obs, "expected access-control observation for /api/user/1")
+        # controlled comparison (accounts A/B both get same record) => confirmed
+        self.assertTrue(any(o.status == "confirmed_issue" for o in obs))
+
+    # ---- security headers / cookies --------------------------------- #
+    def test_missing_security_headers(self):
+        cats = {f.category for f in self.state.findings("security_config")}
+        self.assertIn("Missing Security Header", cats)
+
+    def test_cookie_attributes(self):
+        cats = {f.category for f in self.state.findings("security_config")}
+        self.assertIn("Cookie Attribute", cats)
+
+    # ---- exports ------------------------------------------------------ #
+    def test_json_export(self):
+        report = build_json_report(self.state)
+        self.assertEqual(report["tool"], "Web Audit Studio")
+        self.assertIn("endpoints", report)
+        self.assertIn("coverage", report)
+        self.assertIn("findings", report)
+        self.assertIn("known_limitations", report)
+
+    def test_csv_exports(self):
+        for kind in ("endpoints", "data_leaks", "xss", "sqli", "http_anomalies"):
+            out = build_csv(self.state, kind)
+            self.assertTrue(out.strip())
+            self.assertIn(",", out)
+
+    def test_html_report(self):
+        html = build_html_report(self.state)
+        self.assertIn("Web Audit Studio", html)
+        self.assertIn("Security Assessment Report", html)
+
+
+class TestScanCancellation(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.server, cls.base = start_server_pair()
+
+    def test_cancel_stops_scan(self):
+        cfg = ScanConfig(target=self.base + "/", delay=0.0, timeout=5.0,
+                         retries=0, max_concurrency=2, max_pages=1000,
+                         xss_cases_per_param=100, sqli_cases_per_param=100,
+                         rate_limit_pause=0.0)
+        runner = ScanRunner()
+        state = runner.start(cfg)
+        # cancel quickly
+        import time
+        time.sleep(0.05)
+        state.cancel()
+        while runner.is_running():
+            time.sleep(0.02)
+        self.assertTrue(state.cancelled)
+        self.assertIn(state.status, ("cancelled", "completed", "failed"))
+
+
+class TestConcurrencyAndErrors(unittest.TestCase):
+    def test_out_of_scope_blocked(self):
+        cfg = ScanConfig(target="http://allowed.example")
+        client = ScopedHttpClient(cfg)
+        with self.assertRaises(ScopeError):
+            client.request("http://evil.example/")
+
+    def test_no_duplicate_jobs(self):
+        cfg = ScanConfig(target="http://allowed.example", delay=0.0, retries=0)
+        runner = ScanRunner()
+        runner.start(cfg)
+        try:
+            with self.assertRaises(ValueError):
+                runner.start(ScanConfig(target="http://allowed.example"))
+        finally:
+            runner.stop()
+
+    def test_in_scope_request(self):
+        from tests.helpers import make_config
+        server, base = start_server_pair()
+        try:
+            cfg = make_config(base)
+            client = ScopedHttpClient(cfg)
+            resp = client.request(base + "/page2")
+            self.assertEqual(resp.status, 200)
+            self.assertIn("contact", resp.body)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+
+if __name__ == "__main__":
+    unittest.main()
