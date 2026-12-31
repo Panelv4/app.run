@@ -271,6 +271,49 @@ class SqliEngine:
         return el >= 3000.0 and el >= (base * 4.0)
 
     # ------------------------------------------------------------------ #
+    def _probe_sqli_params(self, ep: Endpoint) -> List[str]:
+        """Probe common parameter names with a real injection pattern and
+        return the subset that shows a SQLi indicator (a *new* database error
+        or a significant response differential vs baseline).
+
+        When the crawler discovers no parameters, testing every common name
+        with the full SQLi library is expensive. A one-request-per-name probe
+        identifies which parameters are SQLi-relevant (error-based or
+        differential); the full library then runs only on those, keeping
+        coverage high without unbounded request growth.
+        """
+        from .fingerprint import error_signature, body_fingerprint
+        primary = self._applicable_vectors(ep, "x")[0]
+        probe_payload = "' OR '1'='1"
+        vulnerable: List[str] = []
+        for name in COMMON_PARAMS:
+            try:
+                base_sig = self._baseline(ep, name, primary)
+            except Exception:  # noqa: BLE001
+                continue
+            key = (ep.url, name, primary)
+            base_err = self._baseline_errors.get(key, "")
+            base_len = base_sig[1]
+            try:
+                _lbl, resp = self._send_vector(ep, name, probe_payload, primary)
+            except Exception:  # noqa: BLE001
+                continue
+            if resp.error and resp.status == 0:
+                continue
+            sig_err = error_signature(resp.body)
+            # New DB error absent from baseline => error-based SQLi indicator.
+            if sig_err and sig_err != base_err:
+                vulnerable.append(name)
+                continue
+            # Significant response differential (status change or large
+            # length change) => possible boolean/differential SQLi.
+            if resp.status != base_sig[0]:
+                vulnerable.append(name)
+            elif base_len and abs(resp.length - base_len) > max(64, base_len * 0.5):
+                vulnerable.append(name)
+        return vulnerable
+
+    # ------------------------------------------------------------------ #
     def eligible_params(self, ep: Endpoint) -> List[str]:
         params = list(ep.params)
         for form in ep.forms:
@@ -338,7 +381,21 @@ class SqliEngine:
                 break
             if not self._is_testable(ep):
                 continue
-            params = self.eligible_params(ep) or global_params or list(COMMON_PARAMS)
+            own = self.eligible_params(ep)
+            if own:
+                params = own
+            elif global_params:
+                params = global_params
+            else:
+                # Nothing discovered anywhere: probe common parameter names
+                # for DB-error triggers, then run the full library only on
+                # those. A small prioritized subset is tested as a safety
+                # net if the probe finds nothing (never 0 cases).
+                vulnerable = self._probe_sqli_params(ep)
+                if vulnerable:
+                    params = vulnerable
+                else:
+                    params = list(COMMON_PARAMS)[:20]
             if not params:
                 continue
             for param in params:
