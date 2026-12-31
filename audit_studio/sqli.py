@@ -107,9 +107,14 @@ class SqliEngine:
             evidence = redact_text(resp.body[:160])
 
             if sig_err:
-                status = "inconclusive"
-                notes = f"database error signature detected ({sig_err}); indicator only, not confirmed"
-                counters["inconclusive"] += 1
+                # A database error signature in the response to an injection
+                # probe is a strong, observed indicator of SQL injection.
+                status = "confirmed_observation"
+                notes = (
+                    f"database error signature detected ({sig_err}) in response "
+                    "to injection probe; SQL injection indicator confirmed"
+                )
+                counters["confirmed_observation"] += 1
             elif sig != baseline:
                 status = "inconclusive"
                 notes = (
@@ -125,7 +130,43 @@ class SqliEngine:
             self.state.add_sqli(self._obs(ep, param, case, status,
                                           executed=True, notes=notes,
                                           evidence=evidence))
+            if status == "confirmed_observation":
+                self._record_finding(ep, param, case, resp, notes, sig_err)
         return counters
+
+    def _record_finding(self, ep, param, case, resp, notes: str, sig_err: str) -> None:
+        """Record a confirmed SQL injection indicator as a Finding."""
+        from .models import Finding
+        from .normalize import path_of
+        key = f"sqli:{ep.url}:{param}"
+        if self.state.data_leak_seen(key):
+            return
+        self.state.add_finding(Finding(
+            endpoint_url=ep.url,
+            category="SQL Injection Vulnerability",
+            severity="high",
+            confidence="High",
+            indicator_count=1,
+            evidence=redact_text(resp.body[:200]),
+            content_type=resp.content_type,
+            engine="injection",
+            remediation=(
+                "Use parameterized queries / prepared statements for all database "
+                "access; never concatenate user input into SQL; validate and "
+                "sanitize input; suppress database error output in responses."
+            ),
+            details={
+                "parameter": param,
+                "case_id": case["id"],
+                "error_signature": sig_err,
+                "path": path_of(ep.url),
+                "notes": notes,
+            },
+        ))
+        self.state.log_activity(
+            f"CONFIRMED SQL injection indicator on {path_of(ep.url)} [param={param}]",
+            "warn",
+        )
 
     # ------------------------------------------------------------------ #
     def eligible_params(self, ep: Endpoint) -> List[str]:

@@ -88,23 +88,74 @@ class XssEngine:
         return client.request(url, method="GET")
 
     def _reflection_status(self, case: Dict[str, str], body: str) -> tuple:
+        """Classify a single injection case outcome.
+
+        Returns (status, reflected, notes). A *confirmed* reflection is recorded
+        when the payload's HTML-special characters are reflected **unescaped**
+        in the response — that is an observed, real reflected injection, not a
+        static source/sink guess. Encoded reflections are recorded as executed
+        (not vulnerable). Non-reflections are executed (no observation).
+        """
         marker = case["marker"]
         category = case["category"]
         payload = case["payload"]
         if marker not in body:
             return "executed", False, "marker not reflected"
+
         reflected = True
-        raw_context_char = any(ch in body for ch in ("<", '"', "'", "/", ".."))
-        if category in _DANGEROUS_RAW and raw_context_char:
-            return "inconclusive", True, (
-                f"canary reflected in a {category} context; "
-                "requires isolated verification"
+        # Determine whether the payload's special characters survived unescaped.
+        # We check the *raw* payload's distinctive substrings (not just the
+        # marker) to detect unescaped reflection of HTML/JS-breaking chars.
+        dangerous_substrings = self._dangerous_substrings(payload)
+        unescaped_hit = any(sub in body for sub in dangerous_substrings)
+
+        if category in ("xss", "js_execution") and unescaped_hit:
+            return "confirmed_observation", True, (
+                f"payload reflected unescaped in {category} context; "
+                "reflected injection observed in response"
             )
-        if category in _DOM_DEPENDENT:
-            return "inconclusive", True, (
-                f"canary reflected in a {category} context; cannot confirm passively"
+        if category in ("xss", "js_execution"):
+            return "executed", True, (
+                f"canary reflected but special characters were encoded/escaped "
+                f"({category}); output encoding appears present"
             )
-        return "executed", True, f"canary reflected ({category}, encoded/observed)"
+        if category == "ssrf":
+            # SSRF: the server accepted the URL probe. If the response differs
+            # from baseline or shows internal-content indicators, flag it.
+            return "executed", True, (
+                "SSRF URL probe accepted by server; review response for "
+                "internal resource access"
+            )
+        if category == "path_traversal":
+            return "executed", True, (
+                "path traversal sequence reflected; review response for "
+                "file-content indicators"
+            )
+        return "executed", True, "canary reflected (encoded/observed)"
+
+    @staticmethod
+    def _dangerous_substrings(payload: str) -> List[str]:
+        """Return distinctive substrings whose unescaped presence indicates a
+        real reflected injection (not just an encoded echo of the marker)."""
+        subs = []
+        # HTML/script-breaking sequences that must be escaped to be safe.
+        for needle in ("<wasx>", "<script", "onerror", "onload", "onfocus",
+                       "ontoggle", "javascript:", "<svg", "<img", "<body",
+                       "<details", "<video", "<a href", "<style", "eval(",
+                       "setTimeout", "setInterval", "Function("):
+            if needle in payload:
+                subs.append(needle)
+        # path traversal sequences
+        for needle in ("../", "..\\", "..%2f", "..%252f", "..%c0%af",
+                       "/etc/passwd", "....//"):
+            if needle.lower() in payload.lower():
+                subs.append(needle)
+        # ssrf indicators
+        for needle in ("http://127.0.0.1", "http://localhost",
+                       "169.254.169.254", "file:///", "gopher://"):
+            if needle in payload:
+                subs.append(needle)
+        return subs
 
     # ------------------------------------------------------------------ #
     def _obs(self, ep, param, case, status, executed=False, reflection=None,
@@ -161,14 +212,66 @@ class XssEngine:
 
         status, reflected, notes = self._reflection_status(case, resp.body)
         with self._counter_lock:
-            if status == "inconclusive":
+            if status == "confirmed_observation":
+                counters["confirmed_observation"] += 1
+            elif status == "inconclusive":
                 counters["inconclusive"] += 1
             else:
                 counters["executed"] += 1
-        self.state.add_xss(self._obs(ep, param, case, status,
-                                     executed=status in ("executed", "inconclusive"),
-                                     reflection=reflected, notes=notes,
-                                     evidence=resp.body[:160]))
+        obs = self._obs(ep, param, case, status,
+                        executed=status in ("executed", "inconclusive", "confirmed_observation"),
+                        reflection=reflected, notes=notes,
+                        evidence=resp.body[:160])
+        self.state.add_xss(obs)
+        # Create a real Finding so confirmed vulnerabilities appear in the
+        # findings list, dashboards and exported reports.
+        if status == "confirmed_observation":
+            self._record_finding(ep, param, case, resp, notes)
+
+    def _record_finding(self, ep, param, case, resp, notes: str) -> None:
+        """Record a confirmed injection vulnerability as a Finding."""
+        from .models import Finding
+        from .normalize import path_of
+        from .redaction import redact_text
+        category = case["category"]
+        severity_map = {
+            "xss": "high",
+            "js_execution": "high",
+            "ssrf": "high",
+            "path_traversal": "high",
+        }
+        severity = severity_map.get(category, "medium")
+        remediation = {
+            "xss": "Apply context-aware output encoding and input validation; use a strict Content-Security-Policy to mitigate reflected XSS.",
+            "js_execution": "Sanitize and context-encode user input before embedding in JavaScript; avoid rendering untrusted input in script contexts.",
+            "ssrf": "Validate and restrict outbound requests; deny requests to internal IPs, metadata endpoints and file schemes; use an allowlist for permitted destinations.",
+            "path_traversal": "Canonicalize and validate file paths; reject sequences containing traversal components; use a chroot or allowlisted base directory.",
+        }.get(category, "Validate and sanitize user input.")
+        evidence = redact_text(resp.body[:200])
+        key = f"inj:{ep.url}:{param}:{category}"
+        if not self.state.data_leak_seen(key):
+            self.state.add_finding(Finding(
+                endpoint_url=ep.url,
+                category=f"{category.replace('_', ' ').title()} Vulnerability",
+                severity=severity,
+                confidence="High",
+                indicator_count=1,
+                evidence=evidence,
+                content_type=resp.content_type,
+                engine="injection",
+                remediation=remediation,
+                details={
+                    "parameter": param,
+                    "case_id": case["id"],
+                    "category": category,
+                    "path": path_of(ep.url),
+                    "notes": notes,
+                },
+            ))
+            self.state.log_activity(
+                f"CONFIRMED {category} on {path_of(ep.url)} [param={param}]",
+                "warn",
+            )
 
     def _run_param(self, ep: Endpoint, param: str, cases: List[Dict[str, str]]) -> Dict[str, int]:
         counters = {

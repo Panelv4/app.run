@@ -1,0 +1,7 @@
+# Web Audit Studio — Advanced Web Security Intelligence Platform
+#
+# No third-party dependencies are required. The application uses only the
+# Python standard library (Python 3.9+).
+#
+# Run the automated test suite with:  python -m unittest discover -s tests
+# Launch the dashboard with:          python web_audit_studio.py

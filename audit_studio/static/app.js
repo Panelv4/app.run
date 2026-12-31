@@ -37,7 +37,7 @@ async function download(path, filename) {
 
 const VIEW_TITLES = {
   overview: "Overview", endpoints: "Endpoint Discovery", dataleaks: "Data Leak Intelligence",
-  xss: "XSS Intelligence", sqli: "SQLi Intelligence", http: "HTTP Response Intelligence",
+  vulns: "Vulnerabilities", xss: "XSS Intelligence", sqli: "SQLi Intelligence", http: "HTTP Response Intelligence",
   access: "Access Control", headers: "Security Headers & Cookies",
   forms: "Forms & Parameters", activity: "Scan Activity", reports: "Reports & Exports",
 };
@@ -160,6 +160,15 @@ const VIEWS = {
       { key: "method", label: "Method" }, { key: "path", label: "Path", mono: true },
       { key: "source", label: "Source" }, { key: "status", label: "Status" },
       { key: "classification", label: "Class" }, { key: "params", label: "Params", render: (e) => esc((e.params || []).join(", ")) },
+    ],
+  }),
+  vulns: tableView({
+    key: "vulns", endpoint: "/api/findings?engine=injection", severityFilter: true,
+    columns: [
+      { key: "endpoint_url", label: "Endpoint", mono: true }, { key: "category", label: "Vulnerability" },
+      { key: "severity", label: "Severity", render: (f) => `<span class="sev-tag ${f.severity}">${f.severity}</span>` },
+      { key: "confidence", label: "Confidence" }, { key: "evidence", label: "Evidence", mono: true },
+      { key: "remediation", label: "Remediation" },
     ],
   }),
   dataleaks: tableView({

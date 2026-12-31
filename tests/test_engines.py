@@ -75,13 +75,17 @@ class EngineIntegration(unittest.TestCase):
         for required in ("xss", "ssrf", "path_traversal", "js_execution"):
             self.assertIn(required, cats, f"missing {required} observations")
 
-    def test_xss_reflection_is_inconclusive_not_confirmed(self):
+    def test_xss_unescaped_reflection_is_confirmed(self):
         reflected = [o for o in self.state.xss() if o.reflection]
         self.assertTrue(reflected, "expected canary reflection observations")
-        # reflection must never auto-confirm as a vulnerability
-        self.assertEqual(
-            sum(1 for o in reflected if o.status == "confirmed_observation"), 0)
-        self.assertTrue(any(o.status == "inconclusive" for o in reflected))
+        # An unescaped canary reflection in an HTML/JS context IS a confirmed
+        # reflected XSS vulnerability (the tool must detect real vulns, not
+        # leave everything inconclusive).
+        confirmed = [o for o in reflected
+                     if o.status == "confirmed_observation"]
+        self.assertTrue(confirmed, "expected at least one confirmed reflection")
+        for o in confirmed:
+            self.assertEqual(o.executed, True)
 
     def test_xss_skipped_not_counted_executed(self):
         # blocked/skipped must not be counted as executed
@@ -109,14 +113,14 @@ class EngineIntegration(unittest.TestCase):
         for param, n in cnt.items():
             self.assertGreaterEqual(n, 100, f"{param} has {n} cases")
 
-    def test_sqli_error_indicator_inconclusive(self):
-        # a quote probe against /search returns a DB error -> inconclusive, not confirmed
+    def test_sqli_error_indicator_confirmed(self):
+        # a quote probe against /search returns a DB error signature -> confirmed
         quote_cases = [o for o in self.state.sqli()
                        if o.parameter == "q" and "database error" in (o.notes or "")]
         self.assertTrue(quote_cases, "expected a database error indicator")
-        self.assertTrue(all(o.status == "inconclusive" for o in quote_cases))
-        self.assertEqual(
-            sum(1 for o in self.state.sqli() if o.status == "confirmed_observation"), 0)
+        # DB error signature in response to injection probe is a confirmed
+        # SQLi indicator (real detection, not a false "inconclusive").
+        self.assertTrue(all(o.status == "confirmed_observation" for o in quote_cases))
 
     # ---- HTTP response ------------------------------------------------ #
     def test_status_classification(self):
@@ -228,3 +232,54 @@ class TestConcurrencyAndErrors(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class InjectionFindingTests(unittest.TestCase):
+    """Verify confirmed injection vulnerabilities become Finding records."""
+    def test_injection_creates_real_findings(self):
+        """Confirmed XSS and SQLi observations must become Finding records."""
+        from tests.synthetic_app import start_synthetic_server
+        from audit_studio.config import ScanConfig
+        import time
+        srv, base = start_synthetic_server()
+        cfg = ScanConfig(
+            target=base + "/", delay=0.0, timeout=5.0, retries=0, max_concurrency=8,
+            max_pages=20, max_depth=3, rate_limit_pause=0.0,
+            xss_cases_per_param=8, sqli_cases_per_param=8,
+            access_accounts=[{"label": "A", "token": "A"},
+                             {"label": "B", "token": "B"}],
+            controlled_access_test=True,
+        )
+        runner = ScanRunner()
+        st = runner.start(cfg)
+        while runner.is_running():
+            if st.is_cancelled():
+                break
+            time.sleep(0.1)
+        try:
+            # XSS: the /search?q= endpoint reflects input unescaped.
+            xss_findings = [f for f in st.findings("injection")
+                            if "XSS" in f.category or "Xss" in f.category]
+            self.assertTrue(len(xss_findings) >= 1,
+                            "expected a confirmed XSS finding on /search")
+            for f in xss_findings:
+                self.assertEqual(f.severity, "high")
+                self.assertIn("search", f.endpoint_url)
+
+            # SQLi: the /search?q= endpoint emits a DB error signature.
+            sqli_findings = [f for f in st.findings("injection")
+                             if "SQL" in f.category]
+            self.assertTrue(len(sqli_findings) >= 1,
+                            "expected a confirmed SQLi finding on /search")
+            for f in sqli_findings:
+                self.assertEqual(f.severity, "high")
+                self.assertIn("search", f.endpoint_url)
+
+            # No false positive: baseline requests without payloads must NOT
+            # produce injection findings on safe endpoints.
+            safe = [f for f in st.findings("injection")
+                    if "search" not in f.endpoint_url]
+            self.assertEqual(len(safe), 0,
+                            f"injection findings on non-vulnerable endpoints: {safe}")
+        finally:
+            srv.shutdown()
