@@ -76,9 +76,33 @@ _DANGEROUS_RAW = {"xss", "js_execution"}
 # its own (e.g. SPA pages with no query-string links or forms). This ensures
 # injection testing always runs rather than silently skipping with 0 cases.
 COMMON_PARAMS = (
-    "q", "search", "query", "keyword", "id", "page", "name", "user",
-    "username", "email", "url", "link", "callback", "target", "ref",
-    "source", "cat", "category", "type", "sort", "filter", "s", "q2",
+    # search / query / text inputs
+    "q", "query", "search", "keyword", "keywords", "term", "searchterm",
+    "sterm", "qtext", "stext", "qry", "qs", "querystring", "searchtext",
+    "filtertext", "look", "lookfor", "find", "needle", "text", "txt",
+    "input", "msg", "message", "comment", "content", "data",
+    # identifiers
+    "id", "ids", "uid", "userid", "cid", "pid", "rid", "rowid", "idx",
+    "index", "no", "num", "number", "code", "uuid", "guid", "ref",
+    "referrer",
+    # names / profiles
+    "name", "username", "user", "nickname", "displayname", "nick",
+    "firstname", "lastname", "email", "mail", "phone", "mobile", "tel",
+    "address", "addr", "zip", "postal", "country", "city",
+    # urls / links / files
+    "url", "link", "u", "href", "src", "callback", "target", "source",
+    "file", "filename", "filepath", "path", "dir", "folder", "doc",
+    "document", "resource", "res", "ext", "format",
+    # pagination / sorting / filtering
+    "page", "pageno", "pagenumber", "perpage", "limit", "offset",
+    "count", "sort", "order", "filter", "cat", "category", "type",
+    "tid", "typeid", "catid", "categoryid", "genre",
+    # generic / form / api
+    "s", "q2", "k", "p", "param", "field", "f", "foo", "bar", "test",
+    "x", "y", "action", "cmd", "val", "value", "key", "token", "auth",
+    "select", "option", "opt", "choice", "choices", "form", "formname",
+    "product", "productid", "sku", "tag", "tags", "topics",
+    "from", "to", "start", "end", "date", "dt",
 )
 
 # Header targets probed by the "header" fuzz vector.
@@ -435,6 +459,33 @@ class XssEngine:
         return counters
 
     # ------------------------------------------------------------------ #
+    def _probe_reflecting_params(self, ep: Endpoint) -> List[str]:
+        """Probe common parameter names with a distinctive marker payload and
+        return the subset whose value is reflected in the response.
+
+        When the crawler discovers no parameters (e.g. a bare reflection
+        endpoint with no form or query links), testing every common name
+        with the full 20,000+ case library would be prohibitively expensive.
+        This cheap one-request-per-name probe identifies which parameter
+        names actually reflect input; the full library then runs only on
+        those, keeping coverage high without unbounded request growth.
+        """
+        primary = self._applicable_vectors(ep, "x")[0]
+        probe_marker = "wasprobe9"
+        probe_payload = "<wasprobe>%s</wasprobe>" % probe_marker
+        reflecting: List[str] = []
+        for name in COMMON_PARAMS:
+            try:
+                _lbl, resp = self._send_vector(ep, name, probe_payload, primary)
+            except Exception:  # noqa: BLE001
+                continue
+            if resp.error and resp.status == 0:
+                continue
+            if probe_marker in resp.body:
+                reflecting.append(name)
+        return reflecting
+
+    # ------------------------------------------------------------------ #
     def eligible_params(self, ep: Endpoint) -> List[str]:
         params = list(ep.params)
         for form in ep.forms:
@@ -508,9 +559,21 @@ class XssEngine:
             # endpoints with their own params are tested; endpoints without
             # observed params still get the global parameter set probed against
             # them so injection coverage is not limited to the source URL.
-            # If nothing was discovered anywhere, fall back to common parameter
-            # names so injection testing still runs (never 0 cases).
-            params = self.eligible_params(ep) or global_params or list(COMMON_PARAMS)
+            own = self.eligible_params(ep)
+            if own:
+                params = own
+            elif global_params:
+                params = global_params
+            else:
+                # Nothing discovered anywhere: probe common parameter names
+                # to find which reflect, then run the full library only on
+                # those. A small prioritized subset is tested as a safety
+                # net if the probe finds nothing (never 0 cases).
+                reflected = self._probe_reflecting_params(ep)
+                if reflected:
+                    params = reflected
+                else:
+                    params = list(COMMON_PARAMS)[:20]
             if not params:
                 continue
             for param in params:
