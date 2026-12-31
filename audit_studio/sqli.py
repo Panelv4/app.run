@@ -357,13 +357,19 @@ class SqliEngine:
 
     @staticmethod
     def _is_testable(ep: Endpoint) -> bool:
-        """Skip static assets (CSS/JS/images) where injection is meaningless."""
-        if ep.classification == "static":
+        """Skip endpoints where injection is meaningless.
+
+        Static assets (CSS/JS/images/fonts) and configuration files
+        (robots.txt, sitemap.xml, well-known config, .env, etc.) never process
+        user input into a SQL context. Testing them only wastes requests and
+        time, preventing the scan from reaching real pages.
+        """
+        if ep.classification in ("static", "config"):
             return False
-        ct = (ep.content_type or "").lower()
-        if any(t in ct for t in ("css", "javascript", "image", "font")):
-            if ep.classification == "static":
-                return False
+        ct = (ep.content_type or "").lower().split(";")[0].strip()
+        if ct and any(t in ct for t in ("css", "javascript", "image", "font",
+                                         "octet-stream", "woff", "svg", "map")):
+            return False
         return True
 
     def scan(self) -> Dict[str, Any]:
@@ -387,25 +393,34 @@ class SqliEngine:
         totals = {"total": 0, "executed": 0, "blocked": 0, "skipped": 0,
                   "failed": 0, "inconclusive": 0, "confirmed_observation": 0,
                   "params": 0}
+        # Prioritize endpoints that declare their own parameters: test them
+        # first so a cut-short scan still reaches the likely injection targets.
+        own_param_eps: List[Endpoint] = []
+        no_param_eps: List[Endpoint] = []
         for ep in self.state.endpoints():
+            if self._is_testable(ep) and self.eligible_params(ep):
+                own_param_eps.append(ep)
+            elif self._is_testable(ep):
+                no_param_eps.append(ep)
+
+        for ep in own_param_eps + no_param_eps:
             if self.state.is_cancelled():
                 break
-            if not self._is_testable(ep):
-                continue
             own = self.eligible_params(ep)
             if own:
                 params = own
-            elif global_params:
-                params = global_params
             else:
-                # Nothing discovered anywhere: probe common parameter names
-                # for DB-error triggers, then run the full library only on
-                # those. A small prioritized subset is tested as a safety
-                # net if the probe finds nothing (never 0 cases).
+                # No own params: probe for SQLi-relevant params FIRST. This
+                # catches parameters that trigger DB errors / differentials but
+                # were never surfaced by crawling (absent from the global set).
+                # The probe must run even when global_params is non-empty;
+                # skipping it here let such params slip through undetected.
                 vulnerable = self._probe_sqli_params(ep)
-                if vulnerable:
-                    params = vulnerable
-                else:
+                params = list(vulnerable)
+                for p in global_params:
+                    if p not in params:
+                        params.append(p)
+                if not params:
                     params = list(COMMON_PARAMS)[:20]
             if not params:
                 continue

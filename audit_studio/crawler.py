@@ -56,10 +56,18 @@ _CLASSIFY_KEYWORDS = {
     "static": (".css", ".js", ".png", ".jpg", ".svg", ".ico", ".woff", ".map"),
 }
 
+# Well-known discovery / configuration paths. These serve configuration or
+# discovery metadata, never process user input into a vulnerability context, so
+# they are classified "config" and skipped by the injection engines.
+_CONFIG_PATHS = frozenset(p.lower() for p in _WELL_KNOWN_PATHS)
+
 
 def classify(path: str, content_type: str = "") -> str:
     p = (path or "").lower()
     ct = (content_type or "").lower()
+    # Discovery / config files are never injection targets.
+    if p in _CONFIG_PATHS:
+        return "config"
     for kind, keywords in _CLASSIFY_KEYWORDS.items():
         if any(kw in p for kw in keywords):
             return kind

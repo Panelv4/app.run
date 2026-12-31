@@ -530,13 +530,20 @@ class XssEngine:
 
     @staticmethod
     def _is_testable(ep: Endpoint) -> bool:
-        """Skip static assets (CSS/JS/images) where injection is meaningless."""
-        if ep.classification == "static":
+        """Skip endpoints where injection is meaningless.
+
+        Static assets (CSS/JS/images/fonts) and configuration files
+        (robots.txt, sitemap.xml, well-known config, .env, etc.) never reflect
+        user input in a way that yields a vulnerability. Testing them with the
+        full payload matrix only wastes requests and time — a scan that spends
+        thousands of probes on ``/robots.txt`` never reaches the real pages.
+        """
+        if ep.classification in ("static", "config"):
             return False
-        ct = (ep.content_type or "").lower()
-        if any(t in ct for t in ("css", "javascript", "image", "font", "octet-stream")):
-            if ep.classification == "static":
-                return False
+        ct = (ep.content_type or "").lower().split(";")[0].strip()
+        if ct and any(t in ct for t in ("css", "javascript", "image", "font",
+                                         "octet-stream", "woff", "svg", "map")):
+            return False
         return True
 
     def scan(self) -> Dict[str, Any]:
@@ -561,28 +568,38 @@ class XssEngine:
         totals = {"total": 0, "executed": 0, "blocked": 0, "skipped": 0,
                   "failed": 0, "inconclusive": 0, "confirmed_observation": 0,
                   "params": 0}
+        # Prioritize endpoints that declare their own parameters (forms, query
+        # strings, JS route params): these are the most likely injection targets
+        # and are tested first so a cut-short scan still finds real
+        # vulnerabilities. Endpoints without own params are tested afterwards.
+        own_param_eps: List[Endpoint] = []
+        no_param_eps: List[Endpoint] = []
         for ep in self.state.endpoints():
+            if self._is_testable(ep) and self.eligible_params(ep):
+                own_param_eps.append(ep)
+            elif self._is_testable(ep):
+                no_param_eps.append(ep)
+
+        for ep in own_param_eps + no_param_eps:
             if self.state.is_cancelled():
                 break
-            if not self._is_testable(ep):
-                continue
-            # endpoints with their own params are tested; endpoints without
-            # observed params still get the global parameter set probed against
-            # them so injection coverage is not limited to the source URL.
             own = self.eligible_params(ep)
             if own:
                 params = own
-            elif global_params:
-                params = global_params
             else:
-                # Nothing discovered anywhere: probe common parameter names
-                # to find which reflect, then run the full library only on
-                # those. A small prioritized subset is tested as a safety
-                # net if the probe finds nothing (never 0 cases).
+                # No own params: probe for reflecting params FIRST. This catches
+                # reflection-only parameters (e.g. 'q') that crawling never
+                # surfaced — a param the crawler never saw is absent from the
+                # global set, so testing only global_params would miss it. The
+                # probe must run even when global_params is non-empty; skipping
+                # it here is exactly what let reflection-only params slip through
+                # undetected. Global params are then added as a backup.
                 reflected = self._probe_reflecting_params(ep)
-                if reflected:
-                    params = reflected
-                else:
+                params = list(reflected)
+                for p in global_params:
+                    if p not in params:
+                        params.append(p)
+                if not params:
                     params = list(COMMON_PARAMS)[:20]
             if not params:
                 continue

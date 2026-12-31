@@ -140,13 +140,17 @@ _JS_QUERY_IN_STRING_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Names that are almost certainly JS locals/callbacks rather than request
-# parameters; excluding them keeps the candidate set clean and FP-free.
+# Names that are almost certainly JS locals/callbacks/keywords rather than
+# request parameters; excluding them keeps the candidate set clean and FP-free.
 _JS_NOISE = {
-    "e", "ev", "evt", "t", "el", "elem", "self", "ctx", "ctx", "i", "j", "k",
+    "e", "ev", "evt", "t", "el", "elem", "self", "ctx", "i", "j", "k",
     "cb", "fn", "func", "callback", "resolve", "reject", "data", "res",
     "req", "request", "response", "err", "error", "options", "opts", "args",
     "arg", "obj", "o", "x", "y", "z", "v", "val", "value", "key", "keys",
+    # JS keywords / literals frequently matched inside minified library code
+    "null", "undefined", "true", "false", "this", "that", "new", "function",
+    "return", "typeof", "instanceof", "length", "constructor", "prototype",
+    "undefined", "window", "document", "console", "global", "module",
 }
 
 
@@ -156,8 +160,10 @@ def extract_js_params(js_text: str) -> List[str]:
     Captures names from common client-side patterns (URLSearchParams getters,
     framework request/params accessors, route templates and query strings
     embedded in string literals). JavaScript is never executed — this is
-    static analysis only. Names that look like JS locals/callbacks are
-    filtered out to keep the candidate set precise.
+    static analysis only. Names that look like JS locals/callbacks/keywords
+    and single-character minified-library names are filtered out to keep the
+    candidate set precise (real single-letter params like ``q`` are still
+    covered by the reflection probe on the target endpoint).
     """
     if not js_text:
         return []
@@ -175,7 +181,10 @@ def extract_js_params(js_text: str) -> List[str]:
     for pattern in patterns:
         for m in pattern.finditer(js_text):
             name = m.group(1)
-            if not name or name in _JS_NOISE:
+            # Single-character names are minified-library noise (e.g. 'a',
+            # 'c', 'l' from jQuery/Bootstrap); real single-letter params are
+            # recovered by the reflection probe, so drop them here.
+            if not name or len(name) < 2 or name in _JS_NOISE:
                 continue
             if name not in seen:
                 seen.add(name)
