@@ -296,12 +296,14 @@ class InjectionFalsePositiveTests(unittest.TestCase):
         state = ScanState("s1", ScanConfig(target="http://e.com/"))
         ep = Endpoint(url="http://e.com/api", path="/api", content_type="application/json")
         engine = XssEngine(state, state.config)
-        # payload whose marker is reflected unescaped in a JSON body
-        case = {"id": "t", "name": "t", "marker": "wasx0001",
-                "payload": "<wasx>wasx0001</wasx>", "category": "xss",
-                "context": "xss"}
+        # executable payload whose signature is reflected unescaped in a JSON body
+        case = {"id": "t", "name": "t", "marker": "xss0001",
+                "payload": "<script>alert('xss0001')</script>",
+                "raw_payload": "<script>alert('xss0001')</script>",
+                "category": "xss", "context": "xss"}
         status, reflected, _ = engine._reflection_status(
-            case, '{"q":"<wasx>wasx0001</wasx>"}', "application/json")
+            case, '{"q":"<script>alert(\'xss0001\')</script>"}',
+            "application/json")
         self.assertEqual(status, "executed")
         self.assertTrue(reflected)
 
@@ -311,13 +313,16 @@ class InjectionFalsePositiveTests(unittest.TestCase):
         from audit_studio.xss import XssEngine
         state = ScanState("s1", ScanConfig(target="http://e.com/"))
         engine = XssEngine(state, state.config)
-        case = {"id": "t", "name": "t", "marker": "wasx0001",
-                "payload": "<wasx>wasx0001</wasx>", "category": "xss",
-                "context": "xss"}
-        # Page reflects only the marker (escaped angle brackets) but its own
-        # <script> tags contain <script> elsewhere in the body.
+        case = {"id": "t", "name": "t", "marker": "xss0001",
+                "payload": "<script>alert('xss0001')</script>",
+                "raw_payload": "<script>alert('xss0001')</script>",
+                "category": "xss", "context": "xss"}
+        # Page reflects only the token (escaped angle brackets) but its own
+        # <script> tags contain <script> elsewhere in the body. The page's
+        # own <script> must not trigger confirmation — the payload signature
+        # (script tag + token) is absent from the echo.
         body = "<html><head><script>var x=1;</script></head>" \
-               "<body>wasx0001</body></html>"
+               "<body>xss0001</body></html>"
         status, reflected, _ = engine._reflection_status(case, body, "text/html")
         self.assertEqual(status, "executed",
                          "dangerous substring outside the canary echo must not confirm")
@@ -329,10 +334,11 @@ class InjectionFalsePositiveTests(unittest.TestCase):
         from audit_studio.xss import XssEngine
         state = ScanState("s1", ScanConfig(target="http://e.com/"))
         engine = XssEngine(state, state.config)
-        case = {"id": "t", "name": "t", "marker": "wasx0001",
-                "payload": "<wasx>wasx0001</wasx>", "category": "xss",
-                "context": "xss"}
-        body = "<html><body>results for <wasx>wasx0001</wasx></body></html>"
+        case = {"id": "t", "name": "t", "marker": "xss0001",
+                "payload": "<script>alert('xss0001')</script>",
+                "raw_payload": "<script>alert('xss0001')</script>",
+                "category": "xss", "context": "xss"}
+        body = "<html><body>results for <script>alert('xss0001')</script></body></html>"
         status, reflected, _ = engine._reflection_status(case, body, "text/html")
         self.assertEqual(status, "confirmed_observation")
         self.assertTrue(reflected)

@@ -2,14 +2,18 @@
 
 Runs the unified injection payload library against every eligible parameter
 (query parameters such as ``?q=``, form fields, etc.) and records per-case
-outcomes. The library holds 10,000+ genuinely distinct, non-executable canary
-cases across four categories.
+outcomes. The library holds 10,000+ genuinely distinct, *executable* probe
+payloads across four categories — real XSS / JS-execution exploits, real
+SSRF probes and real path-traversal sequences.
 
 Reflection / differential observations are recorded as *potential*
-(inconclusive) and never as a confirmed vulnerability: a static or reflection
-observation must never automatically be classified as confirmed. No JavaScript
-is executed and no exploit is performed — payloads are safe canary markers
-delivered as parameter values and the response is observed passively.
+(inconclusive) and never as a confirmed vulnerability on reflection alone: a
+payload is confirmed only when its live exploit signature (the unencoded
+payload from its first HTML tag through the unique reflection token) is
+observed **unescaped** in an HTML/XML rendering context. No JavaScript is
+executed by the scanner — payloads are delivered as parameter values and the
+response is observed passively; a payload is "executable" in that it is a
+genuine exploit vector that would run if reflected unescaped.
 """
 from __future__ import annotations
 
@@ -103,13 +107,13 @@ class XssEngine:
         Returns (status, reflected, notes). A *confirmed* reflection is recorded
         only when all of the following hold, eliminating false positives:
 
-        * the canary marker is reflected in the response,
+        * the reflection token is reflected in the response,
         * the response is an HTML/XML context where reflected HTML/JS is
           actually interpretable (a reflection in a JSON/plain response is not
           exploitable as XSS),
-        * a dangerous payload substring is reflected **unescaped in the region
-          surrounding the marker echo** — not merely present somewhere in the
-          page's own scripts/content.
+        * the payload's live exploit signature (unencoded payload from its
+          first HTML tag through the token) is reflected **unescaped** — not
+          merely present somewhere in the page's own scripts/content.
 
         Encoded reflections, non-HTML contexts and non-reflections are recorded
         as executed (not vulnerable).
@@ -130,19 +134,22 @@ class XssEngine:
                     f"canary reflected but response is not an HTML/XML context "
                     f"({content_type or 'unknown'}); not exploitable as {category}"
                 )
-            dangerous_substrings = self._dangerous_substrings(payload)
-            # Confirm only when a dangerous substring is reflected unescaped
-            # *near the marker echo* — this avoids false positives from the
-            # page's own scripts/content that may contain <script>, onerror,
-            # javascript: etc. independently of the payload reflection.
-            if self._dangerous_near_marker(dangerous_substrings, marker, body):
+            # Confirm only when the *live exploit signature* — the
+            # unencoded payload from its first HTML tag through the marker —
+            # is reflected unescaped. Because the signature contains "<", an
+            # escaped reflection (&lt;script...) will not match, and because
+            # the marker is unique, the page's own scripts/content (which do
+            # not contain the token) cannot trigger a false positive.
+            signature = self._payload_signature(
+                case.get("raw_payload", payload), marker)
+            if signature and signature in body:
                 return "confirmed_observation", True, (
-                    f"payload reflected unescaped near marker in {category} "
+                    f"executable payload reflected unescaped in {category} "
                     "context; reflected injection observed in response"
                 )
             return "executed", True, (
-                f"canary reflected but special characters were encoded/escaped "
-                f"({category}); output encoding appears present"
+                f"payload reflected but HTML-special characters were "
+                f"encoded/escaped ({category}); output encoding appears present"
             )
         if category == "ssrf":
             # SSRF: a reflection alone does not prove the server fetched the
@@ -172,52 +179,34 @@ class XssEngine:
                                      "application/xml", "text/xml"))
 
     @staticmethod
-    def _dangerous_near_marker(dangerous_substrings: List[str], marker: str,
-                               body: str) -> bool:
-        """True if any dangerous substring is reflected unescaped within the
-        window surrounding a marker occurrence.
+    def _payload_signature(raw_payload: str, marker: str) -> str:
+        """Return the live exploit signature to look for in a response.
 
-        The window is sized to the payload so that the dangerous content, which
-        is part of the same reflected payload echo as the marker, is captured —
-        while dangerous strings that appear elsewhere in the page (the site's
-        own scripts) are ignored.
+        The signature is the substring of the *unencoded* payload starting at
+        its first "<" (the HTML/script context breaker) and extending through
+        the marker plus a small tail. It contains a literal "<", so it only
+        matches when the payload is reflected **unescaped** — an escaped
+        reflection (``&lt;script...``) will not match. The unique marker
+        ensures the page's own scripts/content (which lack the token) cannot
+        produce a false positive.
+
+        Returns "" when the payload has no "<" (e.g. a bare JS string), in
+        which case the caller falls back to marker-only reflection.
         """
-        if not dangerous_substrings:
-            return False
-        radius = 160
-        idx = body.find(marker)
-        while idx != -1:
-            start = max(0, idx - radius)
-            end = min(len(body), idx + len(marker) + radius)
-            window = body[start:end]
-            if any(sub in window for sub in dangerous_substrings):
-                return True
-            idx = body.find(marker, idx + 1)
-        return False
-
-    @staticmethod
-    def _dangerous_substrings(payload: str) -> List[str]:
-        """Return distinctive substrings whose unescaped presence indicates a
-        real reflected injection (not just an encoded echo of the marker)."""
-        subs = []
-        # HTML/script-breaking sequences that must be escaped to be safe.
-        for needle in ("<wasx>", "<script", "onerror", "onload", "onfocus",
-                       "ontoggle", "javascript:", "<svg", "<img", "<body",
-                       "<details", "<video", "<a href", "<style", "eval(",
-                       "setTimeout", "setInterval", "Function("):
-            if needle in payload:
-                subs.append(needle)
-        # path traversal sequences
-        for needle in ("../", "..\\", "..%2f", "..%252f", "..%c0%af",
-                       "/etc/passwd", "....//"):
-            if needle.lower() in payload.lower():
-                subs.append(needle)
-        # ssrf indicators
-        for needle in ("http://127.0.0.1", "http://localhost",
-                       "169.254.169.254", "file:///", "gopher://"):
-            if needle in payload:
-                subs.append(needle)
-        return subs
+        idx = raw_payload.find("<")
+        if idx == -1:
+            return ""
+        m = raw_payload.find(marker, idx)
+        if m == -1:
+            # marker precedes the tag — start at the marker instead
+            m = raw_payload.find(marker)
+            if m == -1:
+                return ""
+            start = m
+        else:
+            start = idx
+        end = min(len(raw_payload), m + len(marker) + 2)
+        return raw_payload[start:end]
 
     # ------------------------------------------------------------------ #
     def _obs(self, ep, param, case, status, executed=False, reflection=None,

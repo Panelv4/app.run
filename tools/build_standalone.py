@@ -20,7 +20,7 @@ STATIC = os.path.join(PKG, "static")
 MODULES = [
     "__init__.py", "config.py", "models.py", "normalize.py", "redaction.py",
     "state.py", "httpclient.py", "htmlparse.py", "sitemap.py", "jsextract.py",
-    "fingerprint.py", "crawler.py", "dataleak.py", "xss_cases.py", "xss.py",
+    "fingerprint.py", "crawler.py", "dataleak.py", "xss.py",
     "sqli_cases.py", "sqli.py", "httpresp.py", "accesscontrol.py", "headers.py",
     "reporting.py", "scanner.py", "server.py", "payloads.py",
 ]

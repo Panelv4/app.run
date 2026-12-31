@@ -27,6 +27,7 @@ class SqliEngine:
         self.config = config
         self._baselines: Dict[Tuple[str, str], Tuple[int, int, str]] = {}
         self._baseline_errors: Dict[Tuple[str, str], str] = {}
+        self._baseline_elapsed: Dict[Tuple[str, str], float] = {}
 
     # ------------------------------------------------------------------ #
     def _send(self, ep: Endpoint, param: str, value: str):
@@ -50,9 +51,11 @@ class SqliEngine:
             resp = self._send(ep, param, "")
             sig = (resp.status, resp.length, body_fingerprint(resp.body))
             self._baseline_errors[key] = error_signature(resp.body)
+            self._baseline_elapsed[key] = float(resp.elapsed_ms or 0.0)
         except Exception:  # noqa: BLE001
             sig = (0, 0, "")
             self._baseline_errors[key] = ""
+            self._baseline_elapsed[key] = 0.0
         self._baselines[key] = sig
         return sig
 
@@ -131,6 +134,19 @@ class SqliEngine:
                     "baseline response; not caused by injection probe"
                 )
                 counters["executed"] += 1
+            elif self._is_time_based(case) and self._time_delayed(
+                    resp.elapsed_ms, base_key):
+                # Time-based SQLi: a delayed response to a SLEEP/BENCHMARK
+                # payload, absent from the baseline, confirms a time-based
+                # injection indicator. The delay must be both absolute and
+                # proportional to the baseline to avoid false positives.
+                status = "confirmed_observation"
+                notes = (
+                    f"time-based SQLi indicator: response delayed "
+                    f"{resp.elapsed_ms:.0f}ms vs {self._baseline_elapsed.get(base_key, 0.0):.0f}ms "
+                    "baseline for time-delay payload; delay absent from baseline"
+                )
+                counters["confirmed_observation"] += 1
             elif sig != baseline:
                 status = "inconclusive"
                 notes = (
@@ -183,6 +199,27 @@ class SqliEngine:
             f"CONFIRMED SQL injection indicator on {path_of(ep.url)} [param={param}]",
             "warn",
         )
+
+    # ------------------------------------------------------------------ #
+    @staticmethod
+    def _is_time_based(case: Dict[str, str]) -> bool:
+        """True if the payload is a time-delay SQLi probe (SLEEP/BENCHMARK
+        / pg_sleep / WAITFOR / DBMS_PIPE)."""
+        dim = case.get("dimension", "")
+        if dim == "time_based":
+            return True
+        raw = case.get("raw_payload", case.get("payload", ""))
+        low = raw.lower()
+        return any(k in low for k in ("sleep(", "benchmark(", "pg_sleep",
+                                      "waitfor", "dbms_pipe"))
+
+    def _time_delayed(self, elapsed_ms, key: Tuple[str, str]) -> bool:
+        """True if the response delay is both absolutely and proportionally
+        significant versus the baseline (FP-free time-based confirmation)."""
+        base = self._baseline_elapsed.get(key, 0.0) or 0.0
+        el = float(elapsed_ms or 0.0)
+        # absolute floor (seconds) and a 4x proportional floor
+        return el >= 3000.0 and el >= (base * 4.0)
 
     # ------------------------------------------------------------------ #
     def eligible_params(self, ep: Endpoint) -> List[str]:

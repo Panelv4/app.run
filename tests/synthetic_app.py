@@ -7,6 +7,7 @@ All data is synthetic.
 from __future__ import annotations
 
 import json
+import re
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit, parse_qs
@@ -33,6 +34,21 @@ _USERS = [
     {"user_id": 1, "email": "alice@example.com", "name": "Alice"},
     {"user_id": 2, "email": "bob@example.com", "name": "Bob"},
 ]
+
+# Precise SQLi trigger: matches real injection techniques (boolean, union,
+# time-based, stacked, comment) but NOT XSS payloads. A loose "'" or "OR"
+# substring test would misfire on XSS payloads such as alert('xss0001') or
+# onerror (which contains "or"), so we match whole-word SQLi constructs.
+_SQLI_RE = re.compile(
+    r"(?i)(?:'\s*(?:or|and)\s*'|(?:or|and)\s+\d+\s*=\s*\d+"
+    r"|union\s+(?:all\s+)?select|sleep\s*\(|benchmark\s*\(|pg_sleep\s*\("
+    r"|'\s*--|--\s|#|/\*|;\s*(?:select|drop|insert|update|delete)\s"
+    r"|waitfor\s+delay)"
+)
+
+
+def _is_sqli(value: str) -> bool:
+    return bool(_SQLI_RE.search(value or ""))
 
 
 class SyntheticHandler(BaseHTTPRequestHandler):
@@ -63,7 +79,7 @@ class SyntheticHandler(BaseHTTPRequestHandler):
             self._send(200, "<html><body>contact: admin@corp.example phone 555-123-4567</body></html>")
         elif path == "/search":
             q = qs.get("q", [""])[0]
-            if "'" in q or "OR" in q.upper():
+            if _is_sqli(q):
                 # simulate a database error for SQLi probes
                 self._send(500, "SQLSTATE 42000: Syntax error in SQL statement near '" + q + "'",
                            ctype="text/plain")
