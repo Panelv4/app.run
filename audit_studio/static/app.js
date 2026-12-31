@@ -88,12 +88,13 @@ async function renderOverview() {
 /* ---------- Generic table view ---------- */
 function tableView(config) {
   return async () => {
-    if (!pagination[config.key]) pagination[config.key] = { page: 1, search: "", severity: "", status: "" };
+    if (!pagination[config.key]) pagination[config.key] = { page: 1, search: "", severity: "", status: "", category: "" };
     const p = pagination[config.key];
     const params = new URLSearchParams({ page: p.page, page_size: config.pageSize || 25 });
     if (p.search) params.set("search", p.search);
     if (p.severity) params.set("severity", p.severity);
     if (p.status) params.set("status", p.status);
+    if (p.category) params.set("category", p.category);
     const data = await api(config.endpoint + "?" + params.toString());
     const cols = config.columns;
     const rows = data.items.map((item, i) =>
@@ -109,6 +110,8 @@ function tableView(config) {
           <option value="">All severity</option>${["critical","high","medium","low","informational"].map(o=>`<option ${p.severity===o?"selected":""}>${o}</option>`).join("")}</select>` : ""}
         ${config.statusFilter ? `<select onchange="updateSel('${config.key}','status',this.value)">
           <option value="">All status</option>${config.statusFilter.map(o=>`<option ${p.status===o?"selected":""}>${o}</option>`).join("")}</select>` : ""}
+        ${config.categoryFilter ? `<select onchange="updateSel('${config.key}','category',this.value)">
+          <option value="">All types</option>${config.categoryFilter.map(o=>`<option ${p.category===o?"selected":""}>${o}</option>`).join("")}</select>` : ""}
         <div class="spacer"></div>
         <span class="badge">${data.total} total</span>
       </div>
@@ -171,9 +174,10 @@ const VIEWS = {
   }),
   xss: tableView({
     key: "xss", endpoint: "/api/xss", statusFilter: ["executed", "inconclusive", "blocked", "skipped", "failed"],
+    categoryFilter: ["xss", "ssrf", "path_traversal", "js_execution"],
     columns: [
       { key: "endpoint_url", label: "Endpoint", mono: true }, { key: "parameter", label: "Parameter" },
-      { key: "case_id", label: "Case" }, { key: "category", label: "Type", render: (o) => `<span class="badge">${esc(o.category)}</span>` },
+      { key: "case_id", label: "Case" }, { key: "category", label: "Type", render: (o) => `<span class="badge type-${esc(o.category)}">${esc(o.category)}</span>` },
       { key: "status", label: "Status", render: (o) => `<span class="badge ${o.status}">${o.status}</span>` },
       { key: "notes", label: "Notes" },
     ],
@@ -234,7 +238,16 @@ async function renderActivity() {
     `<div class="activity-item error"><span class="time">${new Date(e.t * 1000).toLocaleTimeString()}</span><span class="msg">${esc(e.message)} (${esc(e.context)})</span></div>`).join("");
   $("content").innerHTML = `
     <div class="panel"><h3>Progress & activity</h3><div class="activity-list">${items || "No activity"}</div></div>
-    <div class="panel"><h3>Coverage</h3><div>XSS: ${esc(cov.xss || "-")}</div><div style="margin-top:6px">SQLi: ${esc(cov.sqli || "-")}</div></div>
+    <div class="panel"><h3>Coverage</h3>
+      <div>XSS/Injection: ${esc(cov.xss || "-")}</div>
+      <div style="margin-top:6px">SQLi: ${esc(cov.sqli || "-")}</div>
+      ${cov.xss_by_category && Object.keys(cov.xss_by_category).length ? `
+        <div style="margin-top:10px"><b>Injection by type</b>
+        <div class="sev-row">
+          ${Object.entries(cov.xss_by_category).map(([k,v]) =>
+            `<span class="badge type-${esc(k)}">${esc(k)}: ${v}</span>`).join("")}
+        </div></div>` : ""}
+    </div>
     ${errors ? `<div class="panel"><h3>Errors</h3><div class="activity-list">${errors}</div></div>` : ""}`;
 }
 

@@ -235,10 +235,16 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/api/coverage":
             if state is None:
-                self._send_json({"xss": {}, "sqli": {}})
+                self._send_json({"xss": {}, "sqli": {}, "xss_by_category": {}})
                 return
             from .reporting import _cov_text
-            self._send_json({"xss": _cov_text(state.xss()), "sqli": _cov_text(state.sqli())})
+            from collections import Counter
+            cats = Counter(o.category for o in state.xss())
+            self._send_json({
+                "xss": _cov_text(state.xss()),
+                "sqli": _cov_text(state.sqli()),
+                "xss_by_category": dict(cats),
+            })
             return
 
         self._send_json({"error": "not found"}, 404)
@@ -311,6 +317,9 @@ class Handler(BaseHTTPRequestHandler):
         status = qs.get("status", [None])[0]
         if status and hasattr(filtered[0] if filtered else object, "status"):
             filtered = [i for i in filtered if getattr(i, "status") == status]
+        category = qs.get("category", [None])[0]
+        if category and hasattr(filtered[0] if filtered else object, "category"):
+            filtered = [i for i in filtered if getattr(i, "category") == category]
 
         reverse = sort.startswith("-")
         key = sort.lstrip("-")

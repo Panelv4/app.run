@@ -159,3 +159,9 @@ label input { display: block; width: 100%; margin-top: 5px; background: var(--bg
   .brand-text, .nav-item, .sidebar-footer { display: none; }
   .nav-item.active { border-left: none; }
 }
+
+/* injection type badges */
+.badge.type-xss { color: #ff7a45; background: rgba(255,122,69,.14); }
+.badge.type-ssrf { color: #1890ff; background: rgba(24,144,255,.14); }
+.badge.type-path_traversal { color: #faad14; background: rgba(250,173,20,.14); }
+.badge.type-js_execution { color: #9254de; background: rgba(146,84,222,.14); }
