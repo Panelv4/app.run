@@ -1,0 +1,209 @@
+"""SQL Injection Intelligence Engine.
+
+Passive, non-state-changing analysis: database error recognition, response
+structure differences, boolean-response anomalies and consistency analysis.
+A database error indicator or a response difference is recorded as an
+*inconclusive* observation — never as a confirmed SQL injection vulnerability.
+State-changing verification is restricted to an isolated test application.
+"""
+from __future__ import annotations
+
+import time
+from typing import Any, Dict, List, Optional, Tuple
+
+from .config import ScanConfig
+from .fingerprint import body_fingerprint, error_signature, response_fingerprint
+from .models import Endpoint, TestObservation
+from .normalize import add_param
+from .redaction import redact_text
+from .state import ScanState
+from .sqli_cases import SQLI_CASES, case_count as sqli_case_count
+
+
+class SqliEngine:
+    def __init__(self, state: ScanState, config: ScanConfig):
+        self.state = state
+        self.config = config
+        self._baselines: Dict[Tuple[str, str], Tuple[int, int, str]] = {}
+
+    # ------------------------------------------------------------------ #
+    def _send(self, ep: Endpoint, param: str, value: str):
+        client = self.state.client
+        method = "POST" if ep.method.upper() == "POST" else "GET"
+        if method == "GET":
+            for form in ep.forms:
+                if any(f.get("name") == param for f in form.get("fields", [])):
+                    method = (form.get("method") or "GET").upper()
+                    break
+        if method == "POST":
+            return client.request(ep.url, method="POST", data={param: value})
+        url = add_param(ep.url, param, value)
+        return client.request(url, method="GET")
+
+    def _baseline(self, ep: Endpoint, param: str) -> Tuple[int, int, str]:
+        key = (ep.url, param)
+        if key in self._baselines:
+            return self._baselines[key]
+        try:
+            resp = self._send(ep, param, "")
+            sig = (resp.status, resp.length, body_fingerprint(resp.body))
+        except Exception:  # noqa: BLE001
+            sig = (0, 0, "")
+        self._baselines[key] = sig
+        return sig
+
+    # ------------------------------------------------------------------ #
+    def _obs(self, ep, param, case, status, executed=False, notes="",
+             evidence="", reflection=None) -> TestObservation:
+        return TestObservation(
+            endpoint_url=ep.url, parameter=param, engine="sqli",
+            case_id=case["id"], case_name=case["name"],
+            category=case["dimension"], status=status, executed=executed,
+            reflection=reflection, context=case["encoding"],
+            evidence=evidence, notes=notes,
+        )
+
+    def _run_param(self, ep: Endpoint, param: str, cases: List[Dict[str, str]]) -> Dict[str, int]:
+        counters = {
+            "total": len(cases), "executed": 0, "blocked": 0, "skipped": 0,
+            "failed": 0, "inconclusive": 0, "confirmed_observation": 0,
+        }
+        sent = 0
+        baseline = self._baseline(ep, param)
+        for case in cases:
+            if self.state.is_cancelled():
+                counters["skipped"] += 1
+                self.state.add_sqli(self._obs(ep, param, case, "skipped",
+                                             notes="scan cancelled"))
+                continue
+            if self.config.max_test_requests_per_endpoint and sent >= self.config.max_test_requests_per_endpoint:
+                counters["skipped"] += 1
+                self.state.add_sqli(self._obs(ep, param, case, "skipped",
+                                             notes="request cap reached"))
+                continue
+            sent += 1
+            try:
+                resp = self._send(ep, param, case["payload"])
+            except Exception as e:  # noqa: BLE001
+                counters["failed"] += 1
+                self.state.add_sqli(self._obs(ep, param, case, "failed",
+                                             notes=f"request error: {e}"))
+                continue
+
+            if resp.status == 429:
+                counters["blocked"] += 1
+                time.sleep(self.config.rate_limit_pause)
+                self.state.add_sqli(self._obs(ep, param, case, "blocked",
+                                             notes="429 Too Many Requests; testing paused"))
+                continue
+            if resp.error and resp.status == 0:
+                counters["failed"] += 1
+                self.state.add_sqli(self._obs(ep, param, case, "failed",
+                                             notes=f"request error: {resp.error}"))
+                continue
+
+            sig = (resp.status, resp.length, body_fingerprint(resp.body))
+            sig_err = error_signature(resp.body)
+            evidence = redact_text(resp.body[:160])
+
+            if sig_err:
+                status = "inconclusive"
+                notes = f"database error signature detected ({sig_err}); indicator only, not confirmed"
+                counters["inconclusive"] += 1
+            elif sig != baseline:
+                status = "inconclusive"
+                notes = (
+                    "response differs from baseline (status/length/body); "
+                    "investigate — not a confirmed vulnerability"
+                )
+                counters["inconclusive"] += 1
+            else:
+                status = "executed"
+                notes = "no observable difference from baseline"
+                counters["executed"] += 1
+
+            self.state.add_sqli(self._obs(ep, param, case, status,
+                                          executed=True, notes=notes,
+                                          evidence=evidence))
+        return counters
+
+    # ------------------------------------------------------------------ #
+    def eligible_params(self, ep: Endpoint) -> List[str]:
+        params = list(ep.params)
+        for form in ep.forms:
+            for field in form.get("fields", []):
+                name = field.get("name")
+                if name and name not in params:
+                    params.append(name)
+        seen = set()
+        out = []
+        for p in params:
+            if p and p not in seen:
+                seen.add(p)
+                out.append(p)
+        return out
+
+    def _global_params(self) -> List[str]:
+        """Collect every parameter name discovered across the whole scan.
+
+        SQLi tests run against *all* discovered parameters on *every*
+        endpoint, not just the endpoint where a parameter was first observed.
+        """
+        seen = set()
+        out = []
+        for ep in self.state.endpoints():
+            for p in self.eligible_params(ep):
+                if p and p not in seen:
+                    seen.add(p)
+                    out.append(p)
+        return out
+
+    @staticmethod
+    def _is_testable(ep: Endpoint) -> bool:
+        """Skip static assets (CSS/JS/images) where injection is meaningless."""
+        if ep.classification == "static":
+            return False
+        ct = (ep.content_type or "").lower()
+        if any(t in ct for t in ("css", "javascript", "image", "font")):
+            if ep.classification == "static":
+                return False
+        return True
+
+    def scan(self) -> Dict[str, Any]:
+        self.state.set_phase("sqli")
+        self.state.log_activity("SQL Injection Intelligence started", "info")
+        library_size = sqli_case_count()
+        per_param = self.config.sqli_cases_per_param or library_size
+        cases = SQLI_CASES[:per_param]
+
+        # Test every discovered parameter against every eligible endpoint.
+        global_params = self._global_params()
+        self.state.log_activity(
+            f"SQLi scope: {len(global_params)} parameter(s) "
+            f"[{', '.join(global_params[:12])}] tested across all endpoints",
+            "info",
+        )
+
+        totals = {"total": 0, "executed": 0, "blocked": 0, "skipped": 0,
+                  "failed": 0, "inconclusive": 0, "confirmed_observation": 0,
+                  "params": 0}
+        for ep in self.state.endpoints():
+            if self.state.is_cancelled():
+                break
+            if not self._is_testable(ep):
+                continue
+            params = self.eligible_params(ep) or global_params
+            if not params:
+                continue
+            for param in params:
+                c = self._run_param(ep, param, cases)
+                totals["params"] += 1
+                for k in ("total", "executed", "blocked", "skipped", "failed",
+                          "inconclusive", "confirmed_observation"):
+                    totals[k] += c[k]
+        self.state.log_activity(
+            f"SQLi Intelligence complete: {totals['params']} param-endpoint "
+            f"combos, {totals['executed']} executed, {totals['inconclusive']} inconclusive",
+            "info",
+        )
+        return totals

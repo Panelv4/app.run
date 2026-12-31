@@ -203,6 +203,34 @@ class XssEngine:
                 out.append(p)
         return out
 
+    def _global_params(self) -> List[str]:
+        """Collect every parameter name discovered across the whole scan.
+
+        Injection tests run against *all* discovered parameters on *every*
+        endpoint, not just the endpoint where a parameter was first observed.
+        This ensures a parameter like ``q`` found on one page is also probed on
+        other pages and API routes.
+        """
+        seen = set()
+        out = []
+        for ep in self.state.endpoints():
+            for p in self.eligible_params(ep):
+                if p and p not in seen:
+                    seen.add(p)
+                    out.append(p)
+        return out
+
+    @staticmethod
+    def _is_testable(ep: Endpoint) -> bool:
+        """Skip static assets (CSS/JS/images) where injection is meaningless."""
+        if ep.classification == "static":
+            return False
+        ct = (ep.content_type or "").lower()
+        if any(t in ct for t in ("css", "javascript", "image", "font", "octet-stream")):
+            if ep.classification == "static":
+                return False
+        return True
+
     def scan(self) -> Dict[str, Any]:
         self.state.set_phase("injection")
         self.state.log_activity(
@@ -212,13 +240,27 @@ class XssEngine:
         library_size = injection_case_count()
         per_param = self.config.xss_cases_per_param or library_size
         cases = _select_cases(per_param)
+
+        # Test every discovered parameter against every eligible endpoint.
+        global_params = self._global_params()
+        self.state.log_activity(
+            f"Injection scope: {len(global_params)} parameter(s) "
+            f"[{', '.join(global_params[:12])}] tested across all endpoints",
+            "info",
+        )
+
         totals = {"total": 0, "executed": 0, "blocked": 0, "skipped": 0,
                   "failed": 0, "inconclusive": 0, "confirmed_observation": 0,
                   "params": 0}
         for ep in self.state.endpoints():
             if self.state.is_cancelled():
                 break
-            params = self.eligible_params(ep)
+            if not self._is_testable(ep):
+                continue
+            # endpoints with their own params are tested; endpoints without
+            # observed params still get the global parameter set probed against
+            # them so injection coverage is not limited to the source URL.
+            params = self.eligible_params(ep) or global_params
             if not params:
                 continue
             for param in params:
@@ -228,8 +270,8 @@ class XssEngine:
                           "inconclusive", "confirmed_observation"):
                     totals[k] += c[k]
         self.state.log_activity(
-            f"Injection Intelligence complete: {totals['params']} params, "
-            f"{totals['executed']} executed, {totals['inconclusive']} inconclusive",
+            f"Injection Intelligence complete: {totals['params']} param-endpoint "
+            f"combos, {totals['executed']} executed, {totals['inconclusive']} inconclusive",
             "info",
         )
         return totals

@@ -89,6 +89,18 @@ class EngineIntegration(unittest.TestCase):
             if o.status in ("blocked", "skipped"):
                 self.assertFalse(o.executed)
 
+    def test_injection_runs_across_all_endpoints(self):
+        # A parameter discovered on one endpoint must also be tested on other
+        # endpoints (not only the source URL).
+        endpoints_tested = {o.endpoint_url for o in self.state.xss()}
+        self.assertGreater(len(endpoints_tested), 1,
+                          "injection tests should run across multiple endpoints")
+        # the global param set should include q and be tested elsewhere too
+        q_endpoints = {o.endpoint_url for o in self.state.xss()
+                       if o.parameter == "q"}
+        self.assertGreater(len(q_endpoints), 1,
+                          "parameter 'q' should be tested on multiple endpoints")
+
     # ---- SQLi coverage ------------------------------------------------ #
     def test_sqli_coverage_at_least_100_per_param(self):
         from collections import Counter
