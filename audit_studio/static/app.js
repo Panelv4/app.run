@@ -130,10 +130,16 @@ function gotoPage(key, page) { pagination[key].page = page; render(); }
 function showDetail(item) {
   $("detailTitle").textContent = "Detail";
   $("detailBody").textContent = JSON.stringify(item, null, 2);
-  $("detailModal").hidden = false;
+  const m = $("detailModal");
+  m.hidden = false;
+  m.style.display = "flex";
 }
 $("closeDetailBtn").addEventListener("click", closeDetail);
-function closeDetail() { $("detailModal").hidden = true; }
+function closeDetail() {
+  const m = $("detailModal");
+  m.hidden = true;
+  m.style.display = "none";
+}
 // close the detail modal on Escape or on a backdrop click
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape") { closeDetail(); }
@@ -269,8 +275,16 @@ async function render() {
 }
 
 /* ---------- Scan control ---------- */
-function openScanModal() { $("scanModal").hidden = false; }
-function closeScanModal() { $("scanModal").hidden = true; }
+function openScanModal() {
+  const m = $("scanModal");
+  m.hidden = false;
+  m.style.display = "flex";
+}
+function closeScanModal() {
+  const m = $("scanModal");
+  m.hidden = true;
+  m.style.display = "none";
+}
 $("cancelScanBtn").addEventListener("click", closeScanModal);
 $("scanModal").addEventListener("click", (e) => {
   if (e.target === $("scanModal")) closeScanModal();
