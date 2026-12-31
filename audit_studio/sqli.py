@@ -13,6 +13,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from .config import ScanConfig
 from .fingerprint import body_fingerprint, error_signature, response_fingerprint
+from .xss import COMMON_PARAMS
 from .models import Endpoint, TestObservation
 from .normalize import add_param
 from .redaction import redact_text
@@ -248,7 +249,7 @@ class SqliEngine:
                 break
             if not self._is_testable(ep):
                 continue
-            params = self.eligible_params(ep) or global_params
+            params = self.eligible_params(ep) or global_params or list(COMMON_PARAMS)
             if not params:
                 continue
             for param in params:

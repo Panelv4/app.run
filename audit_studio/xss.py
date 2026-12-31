@@ -64,6 +64,15 @@ _DOM_DEPENDENT = {"xss", "js_execution"}
 # Categories where a raw reflection is itself a meaningful indicator.
 _DANGEROUS_RAW = {"xss", "js_execution"}
 
+# Common parameter names probed when the crawler discovers no parameters of
+# its own (e.g. SPA pages with no query-string links or forms). This ensures
+# injection testing always runs rather than silently skipping with 0 cases.
+COMMON_PARAMS = (
+    "q", "search", "query", "keyword", "id", "page", "name", "user",
+    "username", "email", "url", "link", "callback", "target", "ref",
+    "source", "cat", "category", "type", "sort", "filter", "s", "q2",
+)
+
 
 class XssEngine:
     """Injection intelligence engine (XSS + SSRF + path traversal + JS exec)."""
@@ -416,7 +425,9 @@ class XssEngine:
             # endpoints with their own params are tested; endpoints without
             # observed params still get the global parameter set probed against
             # them so injection coverage is not limited to the source URL.
-            params = self.eligible_params(ep) or global_params
+            # If nothing was discovered anywhere, fall back to common parameter
+            # names so injection testing still runs (never 0 cases).
+            params = self.eligible_params(ep) or global_params or list(COMMON_PARAMS)
             if not params:
                 continue
             for param in params:

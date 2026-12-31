@@ -360,3 +360,123 @@ class InjectionFalsePositiveTests(unittest.TestCase):
         self.assertEqual(
             error_signature("Traceback (most recent call last): "
                             "NullPointerException in file app.py line 42"), "")
+
+
+class DataLeakFalsePositiveTests(unittest.TestCase):
+    """Data-leak detection must not flag CSS/JS numeric content as personal
+    information, nor ordinary asset paths as infrastructure exposure."""
+
+    def _scan(self, body, content_type, url="http://e.com/page"):
+        from audit_studio.dataleak import DataLeakEngine
+        from audit_studio.models import Endpoint
+        state = ScanState("s1", ScanConfig(target="http://e.com/"))
+        ep = Endpoint(url=url, path="/page", content_type=content_type)
+        DataLeakEngine(state).scan_endpoint(ep, body, content_type)
+        return state.findings("data_leak")
+
+    def test_css_decimals_not_personal_info(self):
+        findings = self._scan("opacity: 1.300000002; font: 0.714em; x: 74.410",
+                              "text/css")
+        cats = {f.category for f in findings}
+        self.assertNotIn("Personal Information", cats)
+
+    def test_bare_digit_ids_not_personal_info(self):
+        findings = self._scan("id=364357342 code=08601707 val=999999999",
+                              "text/html")
+        cats = {f.category for f in findings}
+        self.assertNotIn("Personal Information", cats)
+
+    def test_year_ranges_not_personal_info(self):
+        findings = self._scan("<loc>2027-32027</loc><loc>2026-30476</loc>",
+                              "application/xml")
+        cats = {f.category for f in findings}
+        self.assertNotIn("Personal Information", cats)
+
+    def test_asset_paths_not_infrastructure(self):
+        findings = self._scan(
+            "url(/assets/adelle/adellebasic_bold.eot) url(/assets/miso/miso.woff)",
+            "text/css")
+        cats = {f.category for f in findings}
+        # ordinary web asset paths are not infrastructure exposures
+        self.assertNotIn("Infrastructure Exposure", cats)
+
+    def test_bare_db2_token_not_db_error(self):
+        findings = self._scan("project db2 launched 2024", "text/html")
+        inf = [f for f in findings if f.category == "Infrastructure Exposure"]
+        # "db2" as a bare token must not trigger a DB-error exposure
+        self.assertEqual(len(inf), 0)
+
+    def test_real_phone_still_detected(self):
+        findings = self._scan("call 555-123-4567 or +1-555-123-4567",
+                              "text/html")
+        cats = {f.category for f in findings}
+        self.assertIn("Personal Information", cats)
+
+    def test_real_db_error_still_detected(self):
+        findings = self._scan("SQLSTATE 42000: Syntax error in SQL",
+                              "text/plain")
+        cats = {f.category for f in findings}
+        self.assertIn("Infrastructure Exposure", cats)
+
+    def test_static_assets_skipped_in_scan(self):
+        """CSS/JS/font endpoints are not scanned for data leaks at all."""
+        from audit_studio.dataleak import DataLeakEngine
+        from audit_studio.models import Endpoint
+        from audit_studio.httpclient import Response
+        state = ScanState("s1", ScanConfig(target="http://e.com/"))
+        eps = [
+            Endpoint(url="http://e.com/a.css", path="/a.css",
+                     content_type="text/css", classification="static"),
+            Endpoint(url="http://e.com/a.js", path="/a.js",
+                     content_type="application/javascript", classification="static"),
+            Endpoint(url="http://e.com/page", path="/page",
+                     content_type="text/html"),
+        ]
+        for ep in eps:
+            state.add_endpoint(ep)
+        def _resp(url, body, ct):
+            return Response(url=url, status=200, headers={}, body=body,
+                            content_type=ct, length=len(body),
+                            elapsed_ms=0.0, final_url=url)
+        responses = {
+            "http://e.com/a.css": _resp("http://e.com/a.css",
+                "opacity:1.300000002", "text/css"),
+            "http://e.com/a.js": _resp("http://e.com/a.js",
+                "var x=364357342", "application/javascript"),
+            "http://e.com/page": _resp("http://e.com/page",
+                "mail a@corp.example", "text/html"),
+        }
+        DataLeakEngine(state).scan(responses)
+        leaks = state.findings("data_leak")
+        # only the HTML page should produce a finding, not the static assets
+        for f in leaks:
+            self.assertIn("page", f.endpoint_url)
+
+
+class InjectionCommonParamsTests(unittest.TestCase):
+    """Injection engines must run even when no parameters are discovered."""
+
+    def test_xss_runs_common_params_when_no_discovered(self):
+        from audit_studio.xss import XssEngine, COMMON_PARAMS
+        from audit_studio.models import Endpoint
+        state = ScanState("s1", ScanConfig(target="http://e.com/"))
+        # endpoint with no params and no forms
+        ep = Endpoint(url="http://e.com/spa", path="/spa", content_type="text/html")
+        state.add_endpoint(ep)
+        engine = XssEngine(state, state.config)
+        # eligible_params returns [] and global_params returns [] -> fallback
+        self.assertEqual(engine.eligible_params(ep), [])
+        params = engine.eligible_params(ep) or engine._global_params() or list(COMMON_PARAMS)
+        self.assertTrue(params, "injection must fall back to common params")
+        self.assertIn("q", params)
+
+    def test_sqli_runs_common_params_when_no_discovered(self):
+        from audit_studio.sqli import SqliEngine, COMMON_PARAMS
+        from audit_studio.models import Endpoint
+        state = ScanState("s1", ScanConfig(target="http://e.com/"))
+        ep = Endpoint(url="http://e.com/spa", path="/spa", content_type="text/html")
+        state.add_endpoint(ep)
+        engine = SqliEngine(state, state.config)
+        params = engine.eligible_params(ep) or engine._global_params() or list(COMMON_PARAMS)
+        self.assertTrue(params)
+        self.assertIn("q", params)

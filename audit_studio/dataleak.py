@@ -23,16 +23,23 @@ from .state import ScanState
 # Patterns
 # --------------------------------------------------------------------------- #
 _EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]{2,}@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+# Phone numbers require space/hyphen separators (NOT dots, which are decimal
+# separators in CSS/JS values) and a 3-3-4 digit structure with optional
+# country code. Bare digit runs, decimals and year-ranges do not match.
 _PHONE_RE = re.compile(
-    r"(?<!\d)(?:\+?\d{1,3}[\s.\-]?)?(?:\d{3}[\s.\-]?){2,3}\d{2,4}(?!\d)"
+    r"(?<![\w.])(?:\+?\d{1,3}[\s-])?(?:\(\d{2,4}\)[\s-]|\d{3}[\s-])"
+    r"\d{3}[\s-]\d{4}(?![\w.])"
 )
 _IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
 _INTERNAL_HOST_RE = re.compile(
     r"\b(?:[a-z0-9-]+\.)+(?:internal|local|corp|intranet|lan|priv|home|test|dev|stage)\b",
     re.IGNORECASE,
 )
+# Only clearly sensitive server-side paths are flagged as infrastructure
+# exposure. Ordinary web asset paths (/assets/foo.css) are NOT exposures.
 _PATH_RE = re.compile(
-    r"(?:^|[\s\"'`(=:])((?:/[A-Za-z0-9_\-.]+){2,}/(?:[A-Za-z0-9_\-.]+)+"
+    r"(?:^|[\s\"'`(=:])((?:/(?:etc|var|usr|root|home|proc|sys|opt|srv|private)"
+    r"(?:/[A-Za-z0-9_\-.]+){1,})"
     r"|[A-Za-z]:\\(?:[A-Za-z0-9_\-]+\\)+[A-Za-z0-9_\-]*)",
     re.IGNORECASE,
 )
@@ -42,10 +49,13 @@ _STACK_RE = re.compile(
     r"|NullPointerException|Stack trace|in file .+\.(?:py|rb|php|js|java|cs) line \d+)",
     re.IGNORECASE,
 )
+# Database errors require explicit error-indicating context. Bare tokens such
+# as "db2" (a project slug) must not match.
 _DB_ERROR_RE = re.compile(
-    r"(SQL(?:STATE)?\s*[A-Z0-9-]+|MySQL|PostgreSQL|ORA-\d{5}|SQLite|Microsoft SQL Server"
-    r"|Syntax error in SQL|unterminated quoted string|mysql_fetch|pg_query"
-    r"|DB2|SQLServerException|SQLSTATE)",
+    r"(SQLSTATE\s*[A-Z0-9-]+|SQL[\s_]*error|Syntax error in SQL"
+    r"|unterminated quoted string|mysql_fetch|pg_query"
+    r"|MySQL\s*error|PostgreSQL\s*error|ORA-\d{5}|SQLite\s*error"
+    r"|SQLServerException|Microsoft SQL Server\s*error|DB2\s*(?:error|SQL))",
     re.IGNORECASE,
 )
 _TOKEN_RE = re.compile(
@@ -242,14 +252,38 @@ class DataLeakEngine:
             )
 
     # ------------------------------------------------------------------ #
+    @staticmethod
+    def _is_static_asset(ep: Endpoint) -> bool:
+        """True if the endpoint is a static asset (CSS/JS/image/font) whose
+        content is not a page or API response and should not be scanned for
+        data leaks."""
+        if ep.classification == "static":
+            return True
+        ct = (ep.content_type or "").lower().split(";")[0].strip()
+        if any(t in ct for t in ("css", "javascript", "image", "font",
+                                  "octet-stream", "woff", "eot", "ttf")):
+            return True
+        p = (ep.path or "").lower()
+        if p.endswith((".css", ".js", ".woff", ".woff2", ".eot", ".ttf",
+                       ".otf", ".svg", ".png", ".jpg", ".jpeg", ".gif",
+                       ".ico", ".map", ".mp4", ".webp")):
+            return True
+        return False
+
     def scan(self, responses: Dict[str, Any]) -> int:
         self.state.set_phase("data_leak")
         self.state.log_activity("Data Leak Intelligence started", "info")
         count = 0
+        skipped = 0
         for ep in self.state.endpoints():
             if self.state.is_cancelled():
                 break
             if ep.method.upper() not in ("GET", "POST", ""):
+                continue
+            # Static assets (CSS/JS/fonts/images) contain numeric values and
+            # file paths that are not data leaks — skip them entirely.
+            if self._is_static_asset(ep):
+                skipped += 1
                 continue
             resp = responses.get(ep.url)
             if resp is None or resp.error or resp.status not in (200, 201, 202, 203, 0):
@@ -259,5 +293,8 @@ class DataLeakEngine:
                 count += 1
             except Exception as e:  # noqa: BLE001
                 self.state.log_error(f"data-leak error {ep.url}: {e}", "data_leak")
+        if skipped:
+            self.state.log_activity(
+                f"Data Leak: skipped {skipped} static asset(s)", "info")
         self.state.log_activity(f"Data Leak Intelligence complete: {count} endpoints inspected", "info")
         return count
