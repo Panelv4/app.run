@@ -61,11 +61,11 @@ _DB_ERROR_RE = re.compile(
 _TOKEN_RE = re.compile(
     r"(?i)\b(?:api[_-]?key|apikey|secret|token|access[_-]?token|auth[_-]?token"
     r"|client[_-]?secret|private[_-]?key|session[_-]?id|bearer)\b[\s\"'\'':=]{1,4}"
-    r"([A-Za-z0-9_\-/+=]{8,})"
+    r"(?=[A-Za-z0-9_\-/+=]{8,})(?=[A-Za-z0-9_\-/+=]*\d)([A-Za-z0-9_\-/+=]{8,})"
 )
 _JWT_RE = re.compile(r"\bey[A-Za-z0-9_\-]{4,}\.[A-Za-z0-9_\-]{4,}\.[A-Za-z0-9_\-]{4,}\b")
 _AWS_KEY_RE = re.compile(r"\bAKIA[0-9A-Z]{16}\b")
-_DB_ID_RE = re.compile(r"\b(?:user|user_id|uid|account|customer|member)[_id]?\s*[:=]\s*\d{1,12}\b", re.IGNORECASE)
+_DB_ID_RE = re.compile(r"\b(?:user|user_id|uid|account|customer|member)[_id]?\s*[:=]\s*\d{3,12}\b", re.IGNORECASE)
 _DEBUG_RE = re.compile(
     r"(?i)(\"?(?:debug|dev_mode|developer_mode|verbose|environment|app_env)\"?\s*[:=]\s*\"?(?:true|1|on|production|staging|development)\"?)"
 )
