@@ -1,0 +1,94 @@
+"""Scan configuration model for Web Audit Studio.
+
+A single :class:`ScanConfig` object is shared by the crawler and every detection
+engine so that limits, concurrency and scope are enforced consistently.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field, asdict
+from typing import Any, Dict, List, Optional
+from urllib.parse import urlsplit
+
+
+def _origin(url: str) -> str:
+    parts = urlsplit(url)
+    return f"{parts.scheme}://{parts.netloc}".lower()
+
+
+@dataclass
+class ScanConfig:
+    """Central, serializable scan configuration."""
+
+    # --- Scope -----------------------------------------------------------
+    target: str = ""
+    extra_origins: List[str] = field(default_factory=list)
+
+    # --- Crawl limits ----------------------------------------------------
+    max_pages: int = 150
+    max_depth: int = 4
+    max_js_files: int = 60
+    max_endpoints: int = 400
+
+    # --- Network behavior -----------------------------------------------
+    delay: float = 0.15           # minimum seconds between requests (per-host)
+    timeout: float = 10.0
+    retries: int = 2
+    retry_backoff: float = 0.5
+    max_concurrency: int = 6
+    max_response_bytes: int = 2 * 1024 * 1024  # 2 MiB cap per response
+    follow_redirects: bool = True
+    max_redirects: int = 5
+    user_agent: str = (
+        "WebAuditStudio/2.0 (+security assessment; local authorized scan)"
+    )
+    accept_encoding: str = "gzip, deflate"
+
+    # --- Testing policy --------------------------------------------------
+    # 0 = use the full injection payload library (10,000+ cases)
+    xss_cases_per_param: int = 0
+    # 0 = use the full SQLi payload library
+    sqli_cases_per_param: int = 0
+    rate_limit_pause: float = 3.0   # pause when 429 observed (seconds)
+    # 0 = unlimited (honors the full per-parameter case library); >0 caps requests
+    max_test_requests_per_endpoint: int = 0
+    # Fuzz delivery vectors applied to every parameter. "query"/"form" use the
+    # full selected library; secondary vectors use a capped rotation so vector
+    # coverage is added without unbounded request growth.
+    fuzz_vectors: tuple = ("query", "form", "header", "json", "path", "hpp")
+    # Cases per secondary fuzz vector (0 = use the full selected library).
+    # A bounded default keeps vector coverage high without unbounded growth.
+    fuzz_cases_per_vector: int = 15
+
+    # --- Access control (explicitly authorized test accounts) -----------
+    access_accounts: List[Dict[str, str]] = field(default_factory=list)
+    # Only enable active authorization comparison against synthetic records in a
+    # controlled test environment with explicit authorization.
+    controlled_access_test: bool = False
+
+    # --- Misc -----------------------------------------------------------
+    request_logging: bool = True
+
+    def origins(self) -> List[str]:
+        """Return the set of authorized origins for this scan."""
+        out: List[str] = []
+        if self.target:
+            o = _origin(self.target)
+            if o and o not in out:
+                out.append(o)
+        for extra in self.extra_origins:
+            o = _origin(extra)
+            if o and o not in out:
+                out.append(o)
+        return out
+
+    def is_in_scope(self, url: str) -> bool:
+        return _origin(url) in self.origins()
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: Optional[Dict[str, Any]]) -> "ScanConfig":
+        data = dict(data or {})
+        known = {f for f in cls.__dataclass_fields__}  # type: ignore[attr-defined]
+        return cls(**{k: v for k, v in data.items() if k in known})

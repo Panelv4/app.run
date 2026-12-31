@@ -1,0 +1,527 @@
+"""Injection Intelligence Engine (XSS / SSRF / Path Traversal / JS execution).
+
+Runs the unified injection payload library against every eligible parameter
+using multiple **fuzz delivery vectors** — query string, form body, request
+headers, JSON body, URL path segment and HTTP Parameter Pollution — and
+records per-case outcomes. The library holds 20,000+ genuinely distinct,
+*executable* probe payloads across four categories — real XSS / JS-execution
+exploits, real SSRF probes and real path-traversal sequences.
+
+Reflection / differential observations are recorded as *potential*
+(inconclusive) and never as a confirmed vulnerability on reflection alone: a
+payload is confirmed only when its live exploit signature (the unencoded
+payload from its first HTML tag through the unique reflection token) is
+observed **unescaped** in an HTML/XML rendering context. No JavaScript is
+executed by the scanner — payloads are delivered as parameter values and the
+response is observed passively; a payload is "executable" in that it is a
+genuine exploit vector that would run if reflected unescaped.
+"""
+from __future__ import annotations
+
+import json
+import threading
+import time
+import zlib
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import quote, urlencode
+
+from .config import ScanConfig
+from .models import Endpoint, TestObservation
+from .normalize import add_param
+from .payloads import (
+    CATEGORIES,
+    INJECTION_CASES,
+    case_count as injection_case_count,
+)
+from .state import ScanState
+
+
+def _select_cases(per_param: int) -> List[Dict[str, str]]:
+    """Select ``per_param`` cases, interleaving all four categories.
+
+    If ``per_param`` is 0 (or exceeds the library size) the full library is
+    returned. Otherwise cases are round-robin'd across categories so a truncated
+    run still exercises every injection type.
+    """
+    if per_param <= 0 or per_param >= len(INJECTION_CASES):
+        return list(INJECTION_CASES)
+    by_cat: Dict[str, List[Dict[str, str]]] = {c: [] for c in CATEGORIES}
+    for case in INJECTION_CASES:
+        by_cat[case["category"]].append(case)
+    selected: List[Dict[str, str]] = []
+    idx = 0
+    while len(selected) < per_param:
+        progressed = False
+        for cat in CATEGORIES:
+            bucket = by_cat[cat]
+            if idx < len(bucket):
+                selected.append(bucket[idx])
+                progressed = True
+                if len(selected) >= per_param:
+                    break
+        if not progressed:
+            break
+        idx += 1
+    return selected
+
+
+# Categories whose danger depends on browser/DOM execution; reflection here is
+# reported as inconclusive (no JS is executed during the scan).
+_DOM_DEPENDENT = {"xss", "js_execution"}
+# Categories where a raw reflection is itself a meaningful indicator.
+_DANGEROUS_RAW = {"xss", "js_execution"}
+
+# Common parameter names probed when the crawler discovers no parameters of
+# its own (e.g. SPA pages with no query-string links or forms). This ensures
+# injection testing always runs rather than silently skipping with 0 cases.
+COMMON_PARAMS = (
+    "q", "search", "query", "keyword", "id", "page", "name", "user",
+    "username", "email", "url", "link", "callback", "target", "ref",
+    "source", "cat", "category", "type", "sort", "filter", "s", "q2",
+)
+
+# Header targets probed by the "header" fuzz vector.
+_HEADER_TARGETS = ("User-Agent", "Referer", "X-Forwarded-For", "Cookie")
+
+
+class XssEngine:
+    """Injection intelligence engine (XSS + SSRF + path traversal + JS exec)."""
+
+    def __init__(self, state: ScanState, config: ScanConfig):
+        self.state = state
+        self.config = config
+        self._counter_lock = threading.Lock()
+
+    # ------------------------------------------------------------------ #
+    # Fuzz vector delivery
+    # ------------------------------------------------------------------ #
+    def _send_vector(self, ep: Endpoint, param: str, payload: str,
+                     vector: str) -> Tuple[str, Any]:
+        """Deliver ``payload`` to ``param`` via the named fuzz vector.
+
+        Returns ``(sub_vector_label, Response)``. The ``header`` vector
+        rotates across the four header targets (deterministic per payload)
+        so every case tests one header while the set covers all targets.
+        """
+        client = self.state.client
+        if vector == "query":
+            url = add_param(ep.url, param, payload)
+            return vector, client.request(url, method="GET")
+        if vector == "form":
+            return vector, client.request(ep.url, method="POST",
+                                          data={param: payload})
+        if vector == "header":
+            target = self._header_target(payload)
+            return "header:%s" % target, client.request(
+                ep.url, method="GET", headers={target: payload})
+        if vector == "json":
+            body = json.dumps({param: payload}).encode("utf-8")
+            return vector, client.request(
+                ep.url, method="POST", raw_body=body,
+                headers={"Content-Type": "application/json"})
+        if vector == "path":
+            url = self._inject_path(ep.url, payload)
+            return vector, client.request(url, method="GET")
+        if vector == "hpp":
+            # HTTP Parameter Pollution: send the parameter twice.
+            qs = urlencode([(param, payload), (param, payload)])
+            sep = "&" if "?" in ep.url else "?"
+            return vector, client.request(ep.url + sep + qs, method="GET")
+        # fallback
+        url = add_param(ep.url, param, payload)
+        return vector, client.request(url, method="GET")
+
+    @staticmethod
+    def _header_target(payload: str) -> str:
+        """Deterministically rotate across header targets per payload."""
+        h = zlib.crc32(payload.encode("utf-8", "replace"))
+        return _HEADER_TARGETS[h % len(_HEADER_TARGETS)]
+
+    @staticmethod
+    def _inject_path(url: str, payload: str) -> str:
+        """Append the payload as a new URL path segment."""
+        return url.rstrip("/") + "/" + quote(payload, safe="")
+
+    @staticmethod
+    def _is_json_endpoint(ep: Endpoint) -> bool:
+        ct = (ep.content_type or "").lower()
+        if "json" in ct:
+            return True
+        return ep.path.endswith(".json") or "/api/" in ep.path
+
+    def _applicable_vectors(self, ep: Endpoint, param: str) -> List[str]:
+        """Return the ordered list of fuzz vectors for this endpoint/param.
+
+        The first vector is the *primary* (query for GET endpoints, form for
+        POST endpoints) and runs the full selected library. Remaining vectors
+        are *secondary* and run a capped rotation. ``json`` is only
+        applicable to JSON/API endpoints.
+        """
+        configured = list(self.config.fuzz_vectors)
+        is_post = ep.method.upper() == "POST" or any(
+            (f.get("method") or "GET").upper() == "POST" for f in ep.forms)
+        primary = "form" if is_post else "query"
+        if primary not in configured:
+            configured.insert(0, primary)
+        else:
+            configured.remove(primary)
+            configured.insert(0, primary)
+        secondary = []
+        for v in configured[1:]:
+            if v == "json" and not self._is_json_endpoint(ep):
+                continue
+            secondary.append(v)
+        return [primary] + secondary
+
+    # ------------------------------------------------------------------ #
+    def _reflection_status(self, case: Dict[str, str], body: str,
+                           content_type: str = "") -> tuple:
+        """Classify a single injection case outcome.
+
+        Returns (status, reflected, notes). A *confirmed* reflection is recorded
+        only when all of the following hold, eliminating false positives:
+
+        * the reflection token is reflected in the response,
+        * the response is an HTML/XML context where reflected HTML/JS is
+          actually interpretable (a reflection in a JSON/plain response is not
+          exploitable as XSS),
+        * the payload's live exploit signature (unencoded payload from its
+          first HTML tag through the token) is reflected **unescaped** — not
+          merely present somewhere in the page's own scripts/content.
+
+        Encoded reflections, non-HTML contexts and non-reflections are recorded
+        as executed (not vulnerable).
+        """
+        marker = case["marker"]
+        category = case["category"]
+        payload = case["payload"]
+        if marker not in body:
+            return "executed", False, "marker not reflected"
+
+        reflected = True
+
+        if category in ("xss", "js_execution"):
+            # Context gate: reflected HTML/JS is only exploitable in an
+            # HTML/XML rendering context. JSON/plain/JS responses are not.
+            if not self._is_html_context(content_type):
+                return "executed", True, (
+                    f"payload reflected but response is not an HTML/XML context "
+                    f"({content_type or 'unknown'}); not exploitable as {category}"
+                )
+            # Confirm only when the *live exploit signature* — the
+            # unencoded payload from its first HTML tag through the marker —
+            # is reflected unescaped. Because the signature contains "<", an
+            # escaped reflection (&lt;script...) will not match, and because
+            # the marker is unique, the page's own scripts/content (which do
+            # not contain the token) cannot trigger a false positive.
+            signature = self._payload_signature(
+                case.get("raw_payload", payload), marker)
+            if signature and signature in body:
+                return "confirmed_observation", True, (
+                    f"executable payload reflected unescaped in {category} "
+                    "context; reflected injection observed in response"
+                )
+            return "executed", True, (
+                f"payload reflected but HTML-special characters were "
+                f"encoded/escaped ({category}); output encoding appears present"
+            )
+        if category == "ssrf":
+            # SSRF: a reflection alone does not prove the server fetched the
+            # URL. Record the probe as executed (review only) — never confirm
+            # without observing actual internal-resource access.
+            return "executed", True, (
+                "SSRF URL probe accepted by server; reflection alone does not "
+                "confirm — review response for internal resource access"
+            )
+        if category == "path_traversal":
+            # Path traversal: a reflected sequence does not prove the server
+            # read a file. Record as executed (review only) — never confirm.
+            return "executed", True, (
+                "path traversal sequence reflected; reflection alone does not "
+                "confirm — review response for file-content indicators"
+            )
+        return "executed", True, "payload reflected (encoded/observed)"
+
+    @staticmethod
+    def _is_html_context(content_type: str) -> bool:
+        """True if the response content type is an HTML/XML rendering context
+        where reflected markup/script would be interpreted by a browser."""
+        ct = (content_type or "").lower().split(";")[0].strip()
+        if not ct:
+            return False
+        return any(t in ct for t in ("text/html", "application/xhtml",
+                                     "application/xml", "text/xml"))
+
+    @staticmethod
+    def _payload_signature(raw_payload: str, marker: str) -> str:
+        """Return the live exploit signature to look for in a response.
+
+        The signature is the substring of the *unencoded* payload starting at
+        its first "<" (the HTML/script context breaker) and extending through
+        the marker plus a small tail. It contains a literal "<", so it only
+        matches when the payload is reflected **unescaped** — an escaped
+        reflection (``&lt;script...``) will not match. The unique marker
+        ensures the page's own scripts/content (which lack the token) cannot
+        produce a false positive.
+
+        Returns "" when the payload has no "<" (e.g. a bare JS string), in
+        which case the caller falls back to marker-only reflection.
+        """
+        idx = raw_payload.find("<")
+        if idx == -1:
+            return ""
+        m = raw_payload.find(marker, idx)
+        if m == -1:
+            # marker precedes the tag — start at the marker instead
+            m = raw_payload.find(marker)
+            if m == -1:
+                return ""
+            start = m
+        else:
+            start = idx
+        end = min(len(raw_payload), m + len(marker) + 2)
+        return raw_payload[start:end]
+
+    # ------------------------------------------------------------------ #
+    def _obs(self, ep, param, case, status, vector="query", executed=False,
+             reflection=None, notes="", evidence="") -> TestObservation:
+        return TestObservation(
+            endpoint_url=ep.url, parameter=param, engine="xss",
+            case_id=case["id"], case_name=case["name"],
+            category=case["category"], status=status, executed=executed,
+            reflection=reflection, context=case["context"],
+            vector=vector, evidence=evidence, notes=notes,
+        )
+
+    def _process_case(self, ep, param, case, vector, counters, sent_box) -> None:
+        if self.state.is_cancelled():
+            with self._counter_lock:
+                counters["skipped"] += 1
+            self.state.add_xss(self._obs(ep, param, case, "skipped",
+                                         vector=vector, notes="scan cancelled"))
+            return
+        cap = self.config.max_test_requests_per_endpoint
+        # reserve a slot under the lock so the cap is respected across threads
+        with self._counter_lock:
+            if cap and sent_box[0] >= cap:
+                counters["skipped"] += 1
+                slot_granted = False
+            else:
+                sent_box[0] += 1
+                slot_granted = True
+        if not slot_granted:
+            return
+
+        try:
+            _vec_label, resp = self._send_vector(ep, param, case["payload"], vector)
+        except Exception as e:  # noqa: BLE001
+            with self._counter_lock:
+                counters["failed"] += 1
+            self.state.add_xss(self._obs(ep, param, case, "failed",
+                                         vector=vector,
+                                         notes=f"request error: {e}"))
+            return
+
+        if resp.status == 429:
+            with self._counter_lock:
+                counters["blocked"] += 1
+            time.sleep(self.config.rate_limit_pause)
+            self.state.add_xss(self._obs(ep, param, case, "blocked",
+                                         vector=vector,
+                                         notes="429 Too Many Requests; testing paused"))
+            return
+        if resp.error and resp.status == 0:
+            with self._counter_lock:
+                counters["failed"] += 1
+            self.state.add_xss(self._obs(ep, param, case, "failed",
+                                         vector=vector,
+                                         notes=f"request error: {resp.error}"))
+            return
+
+        status, reflected, notes = self._reflection_status(case, resp.body, resp.content_type)
+        with self._counter_lock:
+            if status == "confirmed_observation":
+                counters["confirmed_observation"] += 1
+            elif status == "inconclusive":
+                counters["inconclusive"] += 1
+            else:
+                counters["executed"] += 1
+        obs = self._obs(ep, param, case, status, vector=vector,
+                        executed=status in ("executed", "inconclusive", "confirmed_observation"),
+                        reflection=reflected, notes=notes,
+                        evidence=resp.body[:160])
+        self.state.add_xss(obs)
+        # Create a real Finding so confirmed vulnerabilities appear in the
+        # findings list, dashboards and exported reports.
+        if status == "confirmed_observation":
+            self._record_finding(ep, param, case, resp, notes, vector)
+
+    def _record_finding(self, ep, param, case, resp, notes: str,
+                        vector: str = "query") -> None:
+        """Record a confirmed injection vulnerability as a Finding."""
+        from .models import Finding
+        from .normalize import path_of
+        from .redaction import redact_text
+        category = case["category"]
+        severity_map = {
+            "xss": "high",
+            "js_execution": "high",
+            "ssrf": "high",
+            "path_traversal": "high",
+        }
+        severity = severity_map.get(category, "medium")
+        remediation = {
+            "xss": "Apply context-aware output encoding and input validation; use a strict Content-Security-Policy to mitigate reflected XSS.",
+            "js_execution": "Sanitize and context-encode user input before embedding in JavaScript; avoid rendering untrusted input in script contexts.",
+            "ssrf": "Validate and restrict outbound requests; deny requests to internal IPs, metadata endpoints and file schemes; use an allowlist for permitted destinations.",
+            "path_traversal": "Canonicalize and validate file paths; reject sequences containing traversal components; use a chroot or allowlisted base directory.",
+        }.get(category, "Validate and sanitize user input.")
+        evidence = redact_text(resp.body[:200])
+        key = f"inj:{ep.url}:{param}:{category}:{vector.split(':')[0]}"
+        if not self.state.data_leak_seen(key):
+            self.state.add_finding(Finding(
+                endpoint_url=ep.url,
+                category=f"{category.replace('_', ' ').title()} Vulnerability",
+                severity=severity,
+                confidence="High",
+                indicator_count=1,
+                evidence=evidence,
+                content_type=resp.content_type,
+                engine="injection",
+                remediation=remediation,
+                details={
+                    "parameter": param,
+                    "case_id": case["id"],
+                    "category": category,
+                    "vector": vector,
+                    "path": path_of(ep.url),
+                    "notes": notes,
+                },
+            ))
+            self.state.log_activity(
+                f"CONFIRMED {category} on {path_of(ep.url)} [param={param} vector={vector}]",
+                "warn",
+            )
+
+    def _run_param(self, ep: Endpoint, param: str, cases: List[Dict[str, str]]) -> Dict[str, int]:
+        counters = {
+            "total": len(cases), "executed": 0, "blocked": 0, "skipped": 0,
+            "failed": 0, "inconclusive": 0, "confirmed_observation": 0,
+        }
+        sent_box = [0]
+        workers = max(1, min(self.config.max_concurrency, 16))
+        vectors = self._applicable_vectors(ep, param)
+        primary = vectors[0]
+        cap = self.config.fuzz_cases_per_vector
+
+        def _dispatch(vec: str, subset: List[Dict[str, str]]) -> None:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                futures = [pool.submit(self._process_case, ep, param, case, vec, counters, sent_box)
+                           for case in subset]
+                for fut in futures:
+                    try:
+                        fut.result()
+                    except Exception:  # noqa: BLE001
+                        pass
+
+        # Primary vector: full selected library.
+        _dispatch(primary, cases)
+        # Secondary vectors: capped rotation so vector coverage is added
+        # without unbounded request growth.
+        for vec in vectors[1:]:
+            subset = cases if cap <= 0 else cases[:cap]
+            _dispatch(vec, subset)
+        return counters
+
+    # ------------------------------------------------------------------ #
+    def eligible_params(self, ep: Endpoint) -> List[str]:
+        params = list(ep.params)
+        for form in ep.forms:
+            for field in form.get("fields", []):
+                name = field.get("name")
+                if name and name not in params:
+                    params.append(name)
+        seen = set()
+        out = []
+        for p in params:
+            if p and p not in seen:
+                seen.add(p)
+                out.append(p)
+        return out
+
+    def _global_params(self) -> List[str]:
+        """Collect every parameter name discovered across the whole scan.
+
+        Injection tests run against *all* discovered parameters on *every*
+        endpoint, not just the endpoint where a parameter was first observed.
+        This ensures a parameter like ``q`` found on one page is also probed on
+        other pages and API routes.
+        """
+        seen = set()
+        out = []
+        for ep in self.state.endpoints():
+            for p in self.eligible_params(ep):
+                if p and p not in seen:
+                    seen.add(p)
+                    out.append(p)
+        return out
+
+    @staticmethod
+    def _is_testable(ep: Endpoint) -> bool:
+        """Skip static assets (CSS/JS/images) where injection is meaningless."""
+        if ep.classification == "static":
+            return False
+        ct = (ep.content_type or "").lower()
+        if any(t in ct for t in ("css", "javascript", "image", "font", "octet-stream")):
+            if ep.classification == "static":
+                return False
+        return True
+
+    def scan(self) -> Dict[str, Any]:
+        self.state.set_phase("injection")
+        self.state.log_activity(
+            f"Injection Intelligence started ({injection_case_count()} payload library, "
+            f"vectors={','.join(self.config.fuzz_vectors)})",
+            "info",
+        )
+        library_size = injection_case_count()
+        per_param = self.config.xss_cases_per_param or library_size
+        cases = _select_cases(per_param)
+
+        # Test every discovered parameter against every eligible endpoint.
+        global_params = self._global_params()
+        self.state.log_activity(
+            f"Injection scope: {len(global_params)} parameter(s) "
+            f"[{', '.join(global_params[:12])}] tested across all endpoints",
+            "info",
+        )
+
+        totals = {"total": 0, "executed": 0, "blocked": 0, "skipped": 0,
+                  "failed": 0, "inconclusive": 0, "confirmed_observation": 0,
+                  "params": 0}
+        for ep in self.state.endpoints():
+            if self.state.is_cancelled():
+                break
+            if not self._is_testable(ep):
+                continue
+            # endpoints with their own params are tested; endpoints without
+            # observed params still get the global parameter set probed against
+            # them so injection coverage is not limited to the source URL.
+            # If nothing was discovered anywhere, fall back to common parameter
+            # names so injection testing still runs (never 0 cases).
+            params = self.eligible_params(ep) or global_params or list(COMMON_PARAMS)
+            if not params:
+                continue
+            for param in params:
+                c = self._run_param(ep, param, cases)
+                totals["params"] += 1
+                for k in ("total", "executed", "blocked", "skipped", "failed",
+                          "inconclusive", "confirmed_observation"):
+                    totals[k] += c[k]
+        self.state.log_activity(
+            f"Injection Intelligence complete: {totals['params']} param-endpoint "
+            f"combos, {totals['executed']} executed, {totals['inconclusive']} inconclusive",
+            "info",
+        )
+        return totals

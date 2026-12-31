@@ -1,0 +1,106 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Web Audit Studio — Security Intelligence Platform</title>
+  <link rel="stylesheet" href="/static/styles.css?v=2">
+</head>
+<body>
+  <div class="layout">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="logo">WAS</div>
+        <div class="brand-text">
+          <div class="brand-title">Web Audit Studio</div>
+          <div class="brand-sub" id="versionLabel">v2.0.0</div>
+        </div>
+      </div>
+      <nav class="nav" id="nav">
+        <a data-view="overview" class="nav-item active">Overview</a>
+        <a data-view="endpoints" class="nav-item">Endpoint Discovery</a>
+        <a data-view="dataleaks" class="nav-item">Data Leak Intelligence</a>
+        <a data-view="vulns" class="nav-item">Vulnerabilities</a>
+        <a data-view="xss" class="nav-item">XSS Intelligence</a>
+        <a data-view="sqli" class="nav-item">SQLi Intelligence</a>
+        <a data-view="http" class="nav-item">HTTP Response</a>
+        <a data-view="access" class="nav-item">Access Control</a>
+        <a data-view="headers" class="nav-item">Security Headers</a>
+        <a data-view="forms" class="nav-item">Forms &amp; Parameters</a>
+        <a data-view="activity" class="nav-item">Scan Activity</a>
+        <a data-view="reports" class="nav-item">Reports &amp; Exports</a>
+      </nav>
+      <div class="sidebar-footer">Local security assessment platform</div>
+    </aside>
+
+    <main class="main">
+      <header class="topbar">
+        <div class="topbar-left">
+          <h1 id="viewTitle">Overview</h1>
+          <span class="status-pill" id="scanStatus">idle</span>
+        </div>
+        <div class="topbar-right">
+          <button id="stopBtn" class="btn btn-danger" disabled>Stop Scan</button>
+        </div>
+      </header>
+
+      <section class="content" id="content">
+        <div class="loading">Loading…</div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Scan start modal -->
+  <div class="modal" id="scanModal" hidden>
+    <div class="modal-card">
+      <h2>Start Scan</h2>
+      <label>Target URL
+        <input id="targetInput" type="text" placeholder="https://target.example">
+      </label>
+      <div class="grid2">
+        <label>Max pages
+          <input id="cfgMaxPages" type="number" value="150" min="1">
+        </label>
+        <label>Max depth
+          <input id="cfgMaxDepth" type="number" value="4" min="0">
+        </label>
+        <label>Delay (s)
+          <input id="cfgDelay" type="number" step="0.05" value="0.15" min="0">
+        </label>
+        <label>Timeout (s)
+          <input id="cfgTimeout" type="number" value="10" min="1">
+        </label>
+        <label>Concurrency
+          <input id="cfgConc" type="number" value="6" min="1" max="12">
+        </label>
+        <label>XSS cases / param
+          <input id="cfgXss" type="number" value="100" min="1">
+        </label>
+        <label>SQLi cases / param
+          <input id="cfgSqli" type="number" value="100" min="1">
+        </label>
+        <label>Extra origins (comma)
+          <input id="cfgOrigins" type="text" placeholder="https://extra.example">
+        </label>
+      </div>
+      <div class="modal-actions">
+        <button class="btn" id="cancelScanBtn">Cancel</button>
+        <button class="btn btn-primary" id="startScanBtn">Start Scan</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Detail modal -->
+  <div class="modal" id="detailModal" hidden>
+    <div class="modal-card wide">
+      <div class="modal-head">
+        <h2 id="detailTitle">Detail</h2>
+        <button class="btn btn-ghost" id="closeDetailBtn" onclick="closeDetail()">Close</button>
+      </div>
+      <pre id="detailBody" class="detail-body"></pre>
+    </div>
+  </div>
+
+  <script src="/static/app.js?v=2"></script>
+</body>
+</html>
