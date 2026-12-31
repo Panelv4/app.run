@@ -87,14 +87,23 @@ class XssEngine:
         url = add_param(ep.url, param, payload)
         return client.request(url, method="GET")
 
-    def _reflection_status(self, case: Dict[str, str], body: str) -> tuple:
+    def _reflection_status(self, case: Dict[str, str], body: str,
+                           content_type: str = "") -> tuple:
         """Classify a single injection case outcome.
 
         Returns (status, reflected, notes). A *confirmed* reflection is recorded
-        when the payload's HTML-special characters are reflected **unescaped**
-        in the response — that is an observed, real reflected injection, not a
-        static source/sink guess. Encoded reflections are recorded as executed
-        (not vulnerable). Non-reflections are executed (no observation).
+        only when all of the following hold, eliminating false positives:
+
+        * the canary marker is reflected in the response,
+        * the response is an HTML/XML context where reflected HTML/JS is
+          actually interpretable (a reflection in a JSON/plain response is not
+          exploitable as XSS),
+        * a dangerous payload substring is reflected **unescaped in the region
+          surrounding the marker echo** — not merely present somewhere in the
+          page's own scripts/content.
+
+        Encoded reflections, non-HTML contexts and non-reflections are recorded
+        as executed (not vulnerable).
         """
         marker = case["marker"]
         category = case["category"]
@@ -103,35 +112,79 @@ class XssEngine:
             return "executed", False, "marker not reflected"
 
         reflected = True
-        # Determine whether the payload's special characters survived unescaped.
-        # We check the *raw* payload's distinctive substrings (not just the
-        # marker) to detect unescaped reflection of HTML/JS-breaking chars.
-        dangerous_substrings = self._dangerous_substrings(payload)
-        unescaped_hit = any(sub in body for sub in dangerous_substrings)
 
-        if category in ("xss", "js_execution") and unescaped_hit:
-            return "confirmed_observation", True, (
-                f"payload reflected unescaped in {category} context; "
-                "reflected injection observed in response"
-            )
         if category in ("xss", "js_execution"):
+            # Context gate: reflected HTML/JS is only exploitable in an
+            # HTML/XML rendering context. JSON/plain/JS responses are not.
+            if not self._is_html_context(content_type):
+                return "executed", True, (
+                    f"canary reflected but response is not an HTML/XML context "
+                    f"({content_type or 'unknown'}); not exploitable as {category}"
+                )
+            dangerous_substrings = self._dangerous_substrings(payload)
+            # Confirm only when a dangerous substring is reflected unescaped
+            # *near the marker echo* — this avoids false positives from the
+            # page's own scripts/content that may contain <script>, onerror,
+            # javascript: etc. independently of the payload reflection.
+            if self._dangerous_near_marker(dangerous_substrings, marker, body):
+                return "confirmed_observation", True, (
+                    f"payload reflected unescaped near marker in {category} "
+                    "context; reflected injection observed in response"
+                )
             return "executed", True, (
                 f"canary reflected but special characters were encoded/escaped "
                 f"({category}); output encoding appears present"
             )
         if category == "ssrf":
-            # SSRF: the server accepted the URL probe. If the response differs
-            # from baseline or shows internal-content indicators, flag it.
+            # SSRF: a reflection alone does not prove the server fetched the
+            # URL. Record the probe as executed (review only) — never confirm
+            # without observing actual internal-resource access.
             return "executed", True, (
-                "SSRF URL probe accepted by server; review response for "
-                "internal resource access"
+                "SSRF URL probe accepted by server; reflection alone does not "
+                "confirm — review response for internal resource access"
             )
         if category == "path_traversal":
+            # Path traversal: a reflected sequence does not prove the server
+            # read a file. Record as executed (review only) — never confirm.
             return "executed", True, (
-                "path traversal sequence reflected; review response for "
-                "file-content indicators"
+                "path traversal sequence reflected; reflection alone does not "
+                "confirm — review response for file-content indicators"
             )
         return "executed", True, "canary reflected (encoded/observed)"
+
+    @staticmethod
+    def _is_html_context(content_type: str) -> bool:
+        """True if the response content type is an HTML/XML rendering context
+        where reflected markup/script would be interpreted by a browser."""
+        ct = (content_type or "").lower().split(";")[0].strip()
+        if not ct:
+            return False
+        return any(t in ct for t in ("text/html", "application/xhtml",
+                                     "application/xml", "text/xml"))
+
+    @staticmethod
+    def _dangerous_near_marker(dangerous_substrings: List[str], marker: str,
+                               body: str) -> bool:
+        """True if any dangerous substring is reflected unescaped within the
+        window surrounding a marker occurrence.
+
+        The window is sized to the payload so that the dangerous content, which
+        is part of the same reflected payload echo as the marker, is captured —
+        while dangerous strings that appear elsewhere in the page (the site's
+        own scripts) are ignored.
+        """
+        if not dangerous_substrings:
+            return False
+        radius = 160
+        idx = body.find(marker)
+        while idx != -1:
+            start = max(0, idx - radius)
+            end = min(len(body), idx + len(marker) + radius)
+            window = body[start:end]
+            if any(sub in window for sub in dangerous_substrings):
+                return True
+            idx = body.find(marker, idx + 1)
+        return False
 
     @staticmethod
     def _dangerous_substrings(payload: str) -> List[str]:
@@ -210,7 +263,7 @@ class XssEngine:
                                          notes=f"request error: {resp.error}"))
             return
 
-        status, reflected, notes = self._reflection_status(case, resp.body)
+        status, reflected, notes = self._reflection_status(case, resp.body, resp.content_type)
         with self._counter_lock:
             if status == "confirmed_observation":
                 counters["confirmed_observation"] += 1

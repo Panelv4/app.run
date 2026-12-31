@@ -6,6 +6,7 @@ from audit_studio.httpresp import classify_status
 from audit_studio.httpclient import ScopedHttpClient, ScopeError
 from audit_studio.config import ScanConfig
 from audit_studio.scanner import ScanRunner
+from audit_studio.state import ScanState
 from audit_studio.reporting import build_csv, build_html_report, build_json_report
 from tests.helpers import run_scan, start_server_pair
 
@@ -283,3 +284,79 @@ class InjectionFindingTests(unittest.TestCase):
                             f"injection findings on non-vulnerable endpoints: {safe}")
         finally:
             srv.shutdown()
+
+
+class InjectionFalsePositiveTests(unittest.TestCase):
+    """Verify confirmed injection detection has no false positives."""
+
+    def test_xss_not_confirmed_in_json_context(self):
+        """Reflection in a JSON response must not confirm XSS."""
+        from audit_studio.xss import XssEngine
+        from audit_studio.models import Endpoint
+        state = ScanState("s1", ScanConfig(target="http://e.com/"))
+        ep = Endpoint(url="http://e.com/api", path="/api", content_type="application/json")
+        engine = XssEngine(state, state.config)
+        # payload whose marker is reflected unescaped in a JSON body
+        case = {"id": "t", "name": "t", "marker": "wasx0001",
+                "payload": "<wasx>wasx0001</wasx>", "category": "xss",
+                "context": "xss"}
+        status, reflected, _ = engine._reflection_status(
+            case, '{"q":"<wasx>wasx0001</wasx>"}', "application/json")
+        self.assertEqual(status, "executed")
+        self.assertTrue(reflected)
+
+    def test_xss_not_confirmed_when_page_has_own_scripts(self):
+        """A dangerous substring in the page's own content (not the canary
+        echo) must not trigger confirmation."""
+        from audit_studio.xss import XssEngine
+        state = ScanState("s1", ScanConfig(target="http://e.com/"))
+        engine = XssEngine(state, state.config)
+        case = {"id": "t", "name": "t", "marker": "wasx0001",
+                "payload": "<wasx>wasx0001</wasx>", "category": "xss",
+                "context": "xss"}
+        # Page reflects only the marker (escaped angle brackets) but its own
+        # <script> tags contain <script> elsewhere in the body.
+        body = "<html><head><script>var x=1;</script></head>" \
+               "<body>wasx0001</body></html>"
+        status, reflected, _ = engine._reflection_status(case, body, "text/html")
+        self.assertEqual(status, "executed",
+                         "dangerous substring outside the canary echo must not confirm")
+        self.assertTrue(reflected)
+
+    def test_xss_confirmed_when_dangerous_near_marker(self):
+        """A dangerous substring reflected unescaped next to the marker in an
+        HTML context IS confirmed (real reflected XSS)."""
+        from audit_studio.xss import XssEngine
+        state = ScanState("s1", ScanConfig(target="http://e.com/"))
+        engine = XssEngine(state, state.config)
+        case = {"id": "t", "name": "t", "marker": "wasx0001",
+                "payload": "<wasx>wasx0001</wasx>", "category": "xss",
+                "context": "xss"}
+        body = "<html><body>results for <wasx>wasx0001</wasx></body></html>"
+        status, reflected, _ = engine._reflection_status(case, body, "text/html")
+        self.assertEqual(status, "confirmed_observation")
+        self.assertTrue(reflected)
+
+    def test_sqli_not_confirmed_when_error_in_baseline(self):
+        """A DB error present in the baseline is not caused by injection."""
+        from audit_studio.sqli import SqliEngine
+        from audit_studio.models import Endpoint
+        state = ScanState("s1", ScanConfig(target="http://e.com/"))
+        engine = SqliEngine(state, state.config)
+        ep = Endpoint(url="http://e.com/x", path="/x")
+        # baseline already contains a DB error
+        engine._baselines[(ep.url, "q")] = (500, 50, "abc")
+        engine._baseline_errors[(ep.url, "q")] = "sql_error"
+        # injection response has the same error -> must NOT confirm
+        case = {"id": "t", "name": "t", "payload": "'", "dimension": "error",
+                "encoding": "raw"}
+        counters = engine._run_param(ep, "q", [case])
+        self.assertEqual(counters["confirmed_observation"], 0)
+
+    def test_sqli_not_confirmed_on_stack_trace(self):
+        """A generic stack-trace / NPE page must not confirm SQLi."""
+        from audit_studio.fingerprint import error_signature
+        # The /error endpoint content must yield no DB error signature.
+        self.assertEqual(
+            error_signature("Traceback (most recent call last): "
+                            "NullPointerException in file app.py line 42"), "")

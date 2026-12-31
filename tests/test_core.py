@@ -153,8 +153,18 @@ class TestFingerprint(unittest.TestCase):
         self.assertEqual(body_fingerprint("a  b\nc"), body_fingerprint("a b c"))
 
     def test_error_signature(self):
+        # Genuine database error phrases are detected.
         self.assertEqual(error_signature("SQLSTATE 42000 syntax error"), "sql_error")
-        self.assertIn("stack_trace", error_signature("Traceback (most recent call last)"))
+        self.assertEqual(error_signature("You have an error in your SQL syntax"),
+                         "sql_error")
+        self.assertIn("mysql", error_signature("MySQL error 1064 near query"))
+        self.assertIn("oracle", error_signature("ORA-00933: SQL command not properly ended"))
+        # Generic server errors / stack traces must NOT be treated as database
+        # errors (that would cause false-positive SQLi confirmations).
+        self.assertEqual(error_signature("Traceback (most recent call last)"), "")
+        self.assertEqual(error_signature("NullPointerException in app.py line 42"), "")
+        # Ordinary text containing loose keywords must not match.
+        self.assertEqual(error_signature("the state of sql is unknown"), "")
 
 
 if __name__ == "__main__":

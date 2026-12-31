@@ -25,6 +25,7 @@ class SqliEngine:
         self.state = state
         self.config = config
         self._baselines: Dict[Tuple[str, str], Tuple[int, int, str]] = {}
+        self._baseline_errors: Dict[Tuple[str, str], str] = {}
 
     # ------------------------------------------------------------------ #
     def _send(self, ep: Endpoint, param: str, value: str):
@@ -47,8 +48,10 @@ class SqliEngine:
         try:
             resp = self._send(ep, param, "")
             sig = (resp.status, resp.length, body_fingerprint(resp.body))
+            self._baseline_errors[key] = error_signature(resp.body)
         except Exception:  # noqa: BLE001
             sig = (0, 0, "")
+            self._baseline_errors[key] = ""
         self._baselines[key] = sig
         return sig
 
@@ -105,16 +108,28 @@ class SqliEngine:
             sig = (resp.status, resp.length, body_fingerprint(resp.body))
             sig_err = error_signature(resp.body)
             evidence = redact_text(resp.body[:160])
+            base_key = (ep.url, param)
+            base_err = self._baseline_errors.get(base_key, "")
 
-            if sig_err:
-                # A database error signature in the response to an injection
-                # probe is a strong, observed indicator of SQL injection.
+            # A database error is only confirmed when it is *new* — present in
+            # the injection response but absent from the baseline. A pre-existing
+            # error in the baseline is not caused by the injection probe and must
+            # not be reported (false positive).
+            if sig_err and sig_err != base_err:
                 status = "confirmed_observation"
                 notes = (
                     f"database error signature detected ({sig_err}) in response "
-                    "to injection probe; SQL injection indicator confirmed"
+                    "to injection probe, absent from baseline; SQL injection "
+                    "indicator confirmed"
                 )
                 counters["confirmed_observation"] += 1
+            elif sig_err and sig_err == base_err:
+                status = "executed"
+                notes = (
+                    f"database error signature ({sig_err}) also present in "
+                    "baseline response; not caused by injection probe"
+                )
+                counters["executed"] += 1
             elif sig != baseline:
                 status = "inconclusive"
                 notes = (
