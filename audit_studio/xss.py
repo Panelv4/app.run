@@ -417,6 +417,9 @@ class XssEngine:
                 details={
                     "parameter": param,
                     "case_id": case["id"],
+                    "case_name": case.get("name", ""),
+                    "payload": case.get("payload", ""),
+                    "raw_payload": case.get("raw_payload", ""),
                     "category": category,
                     "vector": vector,
                     "path": path_of(ep.url),
@@ -507,10 +510,17 @@ class XssEngine:
         Injection tests run against *all* discovered parameters on *every*
         endpoint, not just the endpoint where a parameter was first observed.
         This ensures a parameter like ``q`` found on one page is also probed on
-        other pages and API routes.
+        other pages and API routes. Custom parameter names collected by the
+        crawler (from links, forms, JavaScript and route templates) are
+        included via the shared discovered-parameter registry, so coverage is
+        not limited to a fixed name list.
         """
         seen = set()
         out = []
+        for name in self.state.discovered_params():
+            if name and name not in seen:
+                seen.add(name)
+                out.append(name)
         for ep in self.state.endpoints():
             for p in self.eligible_params(ep):
                 if p and p not in seen:

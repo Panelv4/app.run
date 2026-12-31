@@ -165,3 +165,80 @@ label input { display: block; width: 100%; margin-top: 5px; background: var(--bg
 .badge.type-ssrf { color: #1890ff; background: rgba(24,144,255,.14); }
 .badge.type-path_traversal { color: #faad14; background: rgba(250,173,20,.14); }
 .badge.type-js_execution { color: #9254de; background: rgba(146,84,222,.14); }
+
+/* ---------- Live vulnerability notification toasts ---------- */
+.notify-stack {
+  position: fixed;
+  top: 16px;
+  right: 16px;
+  z-index: 1000;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  width: 380px;
+  max-width: calc(100vw - 32px);
+  pointer-events: none;
+}
+.notify-toast {
+  pointer-events: auto;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-left: 4px solid var(--high);
+  border-radius: 10px;
+  padding: 12px 14px;
+  box-shadow: 0 8px 28px rgba(0, 0, 0, .45);
+  animation: notify-in .25s ease;
+  cursor: pointer;
+}
+.notify-toast.critical { border-left-color: var(--critical); }
+.notify-toast.high { border-left-color: var(--high); }
+.notify-toast.medium { border-left-color: var(--medium); }
+.notify-toast.low { border-left-color: var(--low); }
+.notify-toast.informational { border-left-color: var(--info); }
+.notify-toast .ntoast-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+.notify-toast .ntoast-badge {
+  font-size: 10px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: .5px;
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: var(--critical);
+  color: #fff;
+}
+.notify-toast.high .ntoast-badge { background: var(--high); }
+.notify-toast.medium .ntoast-badge { background: var(--medium); color: #3a2a00; }
+.notify-toast.low .ntoast-badge { background: var(--low); }
+.notify-toast.informational .ntoast-badge { background: var(--info); }
+.notify-toast .ntoast-cat { font-weight: 600; font-size: 13px; }
+.notify-toast .ntoast-where {
+  font-size: 12px;
+  color: var(--muted);
+  word-break: break-all;
+  margin-bottom: 6px;
+  font-family: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+}
+.notify-toast .ntoast-payload {
+  font-size: 11px;
+  background: var(--bg-2);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 6px 8px;
+  word-break: break-all;
+  white-space: pre-wrap;
+  font-family: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+}
+.notify-toast .ntoast-payload b { color: var(--muted); font-weight: 600; }
+@keyframes notify-in {
+  from { opacity: 0; transform: translateX(24px); }
+  to { opacity: 1; transform: translateX(0); }
+}
+.notify-toast.hide { animation: notify-out .3s ease forwards; }
+@keyframes notify-out {
+  to { opacity: 0; transform: translateX(24px); }
+}

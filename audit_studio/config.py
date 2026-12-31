@@ -67,6 +67,10 @@ class ScanConfig:
 
     # --- Misc -----------------------------------------------------------
     request_logging: bool = True
+    # Emit a notification (what / where / payload) for every confirmed
+    # vulnerability. Console notification always runs; OS desktop notification
+    # is best-effort. Set False to suppress (e.g. unattended runs).
+    notify_enabled: bool = True
 
     def origins(self) -> List[str]:
         """Return the set of authorized origins for this scan."""

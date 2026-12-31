@@ -13,8 +13,13 @@ from typing import Dict, List, Optional, Set
 from urllib.parse import urljoin, urlsplit
 
 from .config import ScanConfig
-from .htmlparse import parse_html, extract_comments, query_params_from_url
-from .jsextract import extract_js_routes
+from .htmlparse import (
+    parse_html,
+    extract_comments,
+    extract_meta_refresh,
+    query_params_from_url,
+)
+from .jsextract import extract_js_routes, extract_js_params
 from .models import Endpoint, FormRecord
 from .normalize import (
     normalize_url,
@@ -180,6 +185,8 @@ class DeepEndpointDiscovery:
         ct = resp.content_type or ""
         size = resp.length
         params = query_params_from_url(url)
+        for name in params:
+            self.state.add_discovered_param(name)
         js_files: List[str] = []
         forms: List[Dict] = []
 
@@ -201,6 +208,8 @@ class DeepEndpointDiscovery:
                 if not self.config.is_in_scope(action):
                     continue
                 fparams = [f.get("name") for f in form.get("fields", []) if f.get("name")]
+                for name in fparams:
+                    self.state.add_discovered_param(name)
                 record = FormRecord(
                     endpoint_url=normalize_url(action),
                     action=path_of(action),
@@ -230,16 +239,35 @@ class DeepEndpointDiscovery:
                 if surl and self.config.is_in_scope(surl) and path_of(surl).endswith(".js"):
                     js_files.append(surl)
 
-            # inline JS routes
+            # inline JS routes + parameter names referenced in inline scripts
             for inline in parsed.get("inline_scripts", []):
                 for route in extract_js_routes(inline):
                     rurl = absolute(route, base)
                     if rurl and self.config.is_in_scope(rurl):
+                        # register any query-string / template-var params on the route
+                        for rp in query_params_from_url(rurl):
+                            self.state.add_discovered_param(rp)
                         self._add_endpoint(
                             rurl, source="inline_javascript", depth=depth,
                             status=resp.status, content_type=ct,
+                            params=query_params_from_url(rurl),
                         )
                         self._enqueue(rurl, depth + 1, "inline_javascript")
+                for name in extract_js_params(inline):
+                    self.state.add_discovered_param(name)
+
+            # meta refresh redirects can carry query parameters / new paths
+            for murl in extract_meta_refresh(resp.body):
+                murl = absolute(murl, base)
+                if murl and self.config.is_in_scope(murl):
+                    mparams = query_params_from_url(murl)
+                    for name in mparams:
+                        self.state.add_discovered_param(name)
+                    self._add_endpoint(
+                        murl, source="meta_refresh", depth=depth,
+                        status=resp.status, content_type=ct, params=mparams,
+                    )
+                    self._enqueue(murl, depth + 1, "meta_refresh")
 
             # links
             for link in parsed.get("links", []):
@@ -247,6 +275,8 @@ class DeepEndpointDiscovery:
                 if not lurl or not self.config.is_in_scope(lurl):
                     continue
                 link_params = query_params_from_url(lurl)
+                for name in link_params:
+                    self.state.add_discovered_param(name)
                 self._add_endpoint(
                     lurl, source="html_link", depth=depth,
                     params=link_params,
@@ -286,14 +316,24 @@ class DeepEndpointDiscovery:
             status=resp.status, content_type=resp.content_type,
             response_size=resp.length, classification="static",
         )
+        # Extract parameter names referenced in the JS source (framework
+        # accessors, URLSearchParams, route templates) so custom parameters
+        # are discovered without executing the JavaScript.
+        for name in extract_js_params(resp.body):
+            self.state.add_discovered_param(name)
+
         routes = extract_js_routes(resp.body)
         for route in routes:
             rurl = absolute(route, url)
             if rurl and self.config.is_in_scope(rurl):
+                rparams = query_params_from_url(rurl)
+                for name in rparams:
+                    self.state.add_discovered_param(name)
                 self._add_endpoint(
                     rurl, source="javascript_file", depth=depth,
                     status=resp.status, content_type=resp.content_type,
                     classification=classify(path_of(rurl), resp.content_type),
+                    params=rparams,
                 )
                 self._enqueue(rurl, depth + 1, "javascript_file")
 

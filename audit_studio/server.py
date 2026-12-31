@@ -192,6 +192,24 @@ class Handler(BaseHTTPRequestHandler):
                                            ["endpoint_url", "category", "severity"]))
             return
 
+        # Live vulnerability notifications: returns only the findings added
+        # since index ``since`` (append-only), so the dashboard can show a
+        # toast for each new vulnerability without polling the full list.
+        if path == "/api/notifications":
+            since = 0
+            if state is not None:
+                try:
+                    since = int(qs.get("since", ["0"])[0])
+                except (TypeError, ValueError):
+                    since = 0
+                items = state.findings_since(since)
+            else:
+                items = []
+            self._send_json({"since": since, "new": len(items),
+                             "total": len(state.findings()) if state else 0,
+                             "items": [f.to_dict() for f in items]})
+            return
+
         if path == "/api/xss":
             items = state.xss() if state else []
             self._send_json(self._paginate(items, qs, lambda o: o.to_dict(),

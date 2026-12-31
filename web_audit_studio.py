@@ -72,6 +72,8 @@ def main(argv=None) -> int:
     parser.add_argument("--delay", type=float, default=0.15)
     parser.add_argument("--timeout", type=float, default=10.0)
     parser.add_argument("--concurrency", type=int, default=6)
+    parser.add_argument("--no-notify", action="store_true",
+                        help="suppress vulnerability notifications (console + desktop)")
     args = parser.parse_args(argv)
 
     if args.target:
@@ -82,6 +84,7 @@ def main(argv=None) -> int:
             delay=args.delay,
             timeout=args.timeout,
             max_concurrency=args.concurrency,
+            notify_enabled=not args.no_notify,
         )
         return run_cli(args.target, config, args.out)
 

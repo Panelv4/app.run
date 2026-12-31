@@ -62,6 +62,17 @@ class _LinkCollector(HTMLParser):
             src = attrs.get("src")
             if src:
                 self.script_srcs.append(src)
+        # iframe / object / embed carry URLs that may carry query parameters
+        # or lead to additional in-scope endpoints; treat them like links so
+        # the crawler extracts their parameters and follows them in scope.
+        elif tag in ("iframe", "embed"):
+            src = attrs.get("src")
+            if src:
+                self.links.append(src)
+        elif tag == "object":
+            data = attrs.get("data")
+            if data:
+                self.links.append(data)
         elif tag == "base" and attrs.get("href"):
             self.base_href = attrs.get("href")
         # inline event handlers: onclick, onerror, ...

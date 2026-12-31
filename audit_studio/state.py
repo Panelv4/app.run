@@ -49,6 +49,11 @@ class ScanState:
         self._activity: List[Dict[str, Any]] = []
         self._errors: List[Dict[str, Any]] = []
         self._data_leak_keys: set = set()
+        # Global registry of every parameter name discovered anywhere during
+        # the crawl (links, forms, JS, meta, route templates, ...). Custom
+        # parameter names are collected here so injection engines test them
+        # across all endpoints rather than relying on a fixed name list.
+        self._discovered_params: set = set()
 
         self.cancelled = False
         self.status = "running"
@@ -146,12 +151,49 @@ class ScanState:
     def add_finding(self, finding: Finding) -> None:
         with self._lock:
             self._findings.append(finding)
+        # Emit a notification (what / where / payload) for every confirmed
+        # vulnerability. Centralised here so every engine benefits, and
+        # guarded by the scan config so it can be disabled if desired.
+        if getattr(self.config, "notify_enabled", True):
+            try:
+                from .notify import notify_finding
+
+                notify_finding(finding)
+            except Exception:  # noqa: BLE001 — notification must never break a scan
+                pass
 
     def findings(self, engine: Optional[str] = None) -> List[Finding]:
         with self._lock:
             if engine:
                 return [f for f in self._findings if f.engine == engine]
             return list(self._findings)
+
+    def findings_since(self, index: int) -> List[Finding]:
+        """Return findings added at index ``index`` or later.
+
+        Findings are append-only and never removed, so the nth finding added
+        is always at position ``n``. This lets the dashboard fetch only the
+        *new* findings since its last poll for live notifications.
+        """
+        with self._lock:
+            idx = max(0, int(index))
+            return list(self._findings[idx:])
+
+    # ------------------------------------------------------------------ #
+    # Discovered parameter registry
+    # ------------------------------------------------------------------ #
+    def add_discovered_param(self, name: str) -> None:
+        """Record a parameter name discovered during crawling."""
+        name = (name or "").strip()
+        if not name:
+            return
+        with self._lock:
+            self._discovered_params.add(name)
+
+    def discovered_params(self) -> List[str]:
+        """Every parameter name discovered anywhere during the crawl."""
+        with self._lock:
+            return sorted(self._discovered_params)
 
     # ------------------------------------------------------------------ #
     # Data-leak dedup
@@ -266,7 +308,7 @@ class ScanState:
     def summary(self) -> ScanSummary:
         with self._lock:
             endpoints = [self._endpoints[k] for k in self._endpoint_order]
-            all_params = set()
+            all_params = set(self._discovered_params)
             for ep in endpoints:
                 all_params.update(ep.params)
             for f in self._forms:
@@ -290,6 +332,7 @@ class ScanState:
                 xss_cases=len(self._xss),
                 sqli_cases=len(self._sqli),
                 security_findings=security_findings,
+                total_findings=len(self._findings),
                 http_anomalies=len(self._http),
                 access_observations=len(self._access),
             )
