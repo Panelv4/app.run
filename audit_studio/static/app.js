@@ -257,7 +257,7 @@ const VIEWS = {
     const data = await api("/api/dom_xss");
     const paths = Object.keys(data || {}).sort();
     if (!paths.length) {
-      $(\"content\").innerHTML = '<div class="panel">No DOM XSS indicators found. The crawler analyzes inline scripts for untrusted-data sources (location.href, document.URL) flowing into executable sinks (innerHTML, eval, document.write).</div>';
+      $("content").innerHTML = '<div class="panel">No DOM XSS indicators found. The crawler analyzes inline scripts for untrusted-data sources (location.href, document.URL) flowing into executable sinks (innerHTML, eval, document.write).</div>';
       return;
     }
     const cards = paths.map((path) => {
@@ -284,7 +284,7 @@ const VIEWS = {
         ${scripts}
       </div>`;
     }).join("");
-    $(\"content\").innerHTML = `
+    $("content").innerHTML = `
       <div class="panel"><p style="color:var(--muted)">DOM XSS analysis scans inline JavaScript for <b>sources</b> (location.href, document.URL, window.name) and <b>sinks</b> (innerHTML, eval, document.write). When a controlled variable flows from a source to a sink, the page is flagged for manual review. JavaScript is never executed - this is static analysis only.</p></div>
       ${cards}`;
   },
