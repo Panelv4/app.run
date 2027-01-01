@@ -565,6 +565,11 @@ class XssEngine:
         # Reflection: the input value comes back in the response.
         if marker in resp.body:
             return True
+        # A 4xx block means the request was rejected (WAF, auth, etc.) — the
+        # input never reached the application. Treat it as a non-write-point
+        # to avoid false-positive differential confirmations.
+        if resp.status is not None and 400 <= resp.status < 500:
+            return False
         # Differential: the response changes vs the endpoint baseline, so the
         # input is accepted and affects the response even if not reflected.
         base = self.state.responses.get(ep.url)

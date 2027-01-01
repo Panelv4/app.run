@@ -167,6 +167,22 @@ class SqliEngine:
                                           notes=f"request error: {resp.error}"))
             return
 
+        # Guard: time-based SQLi is only meaningful when the server actually
+        # processes the request (2xx/3xx/5xx). A blocked response (401, 403,
+        # 406, 429, etc.) means the injection never reached the database — any
+        # elapsed-time difference is client-side overhead (SSL handshake, body
+        # reading under concurrent load, thread contention) and must NOT be
+        # reported as a time-based SQLi indicator.
+        _is_blocked_status = resp.status is not None and 400 <= resp.status < 500
+        if _is_blocked_status and self._is_time_based(case):
+            counters["executed"] += 1
+            self.state.add_sqli(self._obs(
+                ep, param, case, "executed", vector=vector, executed=True,
+                notes=f"response blocked with HTTP {resp.status}; time-delay "
+                      "measurement not meaningful (client-side overhead, SQL "
+                      "not executed)"))
+            return
+
         sig = (resp.status, resp.length, body_fingerprint(resp.body))
         sig_err = error_signature(resp.body)
         evidence = redact_text(resp.body[:160])
