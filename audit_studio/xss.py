@@ -482,7 +482,14 @@ class XssEngine:
         probe_marker = "wasprobe9"
         probe_payload = "<wasprobe>%s</wasprobe>" % probe_marker
         reflecting: List[str] = []
-        for name in COMMON_PARAMS:
+        # Bound the probe: on large sites with many no-param endpoints, probing
+        # all 140 common names on every endpoint is the dominant cost and
+        # starves the injection phase. max_global_params_per_endpoint caps it.
+        cap = self.config.max_global_params_per_endpoint
+        names = COMMON_PARAMS[:cap] if cap else COMMON_PARAMS
+        for name in names:
+            if self.state.is_cancelled():
+                break
             try:
                 _lbl, resp = self._send_vector(ep, name, probe_payload, primary)
             except Exception:  # noqa: BLE001
