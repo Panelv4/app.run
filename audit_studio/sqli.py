@@ -286,17 +286,37 @@ class SqliEngine:
         coverage high without unbounded request growth.
         """
         from .fingerprint import error_signature, body_fingerprint
+        # Skip endpoints with no interaction indicators - a page with no
+        # forms and no query string in its URL is very unlikely to accept
+        # arbitrary query-string parameters.
+        if not ep.forms and "?" not in ep.url:
+            return []
         primary = self._applicable_vectors(ep, "x")[0]
         probe_payload = "' OR '1'='1"
         vulnerable: List[str] = []
-        for name in COMMON_PARAMS:
+        # Bound the probe: on large sites with many no-param endpoints,
+        # probing all 140 common names on every endpoint is the dominant
+        # cost and starves the SQLi phase.
+        cap = self.config.max_global_params_per_endpoint
+        names = COMMON_PARAMS[:cap] if cap else COMMON_PARAMS
+        # Reuse the scanner-fetched endpoint baseline for the differential
+        # check instead of fetching a per-param baseline. The endpoint baseline
+        # (normal response without the probe param) is a valid reference; the
+        # per-param baseline would be an extra request per param, which on a
+        # large site doubles the probe cost and starves the SQLi phase.
+        ep_base = self.state.responses.get(ep.url)
+        base_status = ep_base.status if ep_base and not ep_base.error else 0
+        base_len = ep_base.length if ep_base and not ep_base.error else 0
+        base_err = ""
+        if ep_base and not ep_base.error:
             try:
-                base_sig = self._baseline(ep, name, primary)
+                from .fingerprint import error_signature
+                base_err = error_signature(ep_base.body)
             except Exception:  # noqa: BLE001
-                continue
-            key = (ep.url, name, primary)
-            base_err = self._baseline_errors.get(key, "")
-            base_len = base_sig[1]
+                base_err = ""
+        for name in names:
+            if self.state.is_cancelled():
+                break
             try:
                 _lbl, resp = self._send_vector(ep, name, probe_payload, primary)
             except Exception:  # noqa: BLE001
@@ -478,6 +498,7 @@ class SqliEngine:
         for ep in own_param_eps + no_param_eps:
             if self.state.is_cancelled():
                 break
+            skip_query_wp = False
             own = self.eligible_params(ep)
             if own:
                 # Candidates are the endpoint's own parameters.
@@ -491,6 +512,12 @@ class SqliEngine:
                 # skipping it here let such params slip through undetected.
                 vulnerable = self._probe_sqli_params(ep)
                 preconfirmed = set(vulnerable)
+                # When the probe found no SQLi-relevant params, the endpoint
+                # is very unlikely to be a query write-point for cross-endpoint
+                # params. Skip the query write-point check for each global param
+                # but still allow header vector checks (the probe only tests
+                # the query vector).
+                skip_query_wp = not vulnerable
                 extras = [p for p in global_params if p not in preconfirmed]
                 cap = self.config.max_global_params_per_endpoint
                 if cap and len(extras) > cap:
@@ -524,6 +551,13 @@ class SqliEngine:
                 for vec in vecs:
                     if param in preconfirmed and vec == primary_vec:
                         confirmed_vecs.append(vec)
+                        continue
+                    # Skip the query write-point check when the probe found
+                    # nothing - an endpoint that shows no SQLi indicator for
+                    # any common name is very unlikely to be a query write
+                    # point. Header vectors are still checked.
+                    if skip_query_wp and vec == "query":
+                        continue
                         continue
                     if self._is_write_point(ep, param, vec):
                         confirmed_vecs.append(vec)

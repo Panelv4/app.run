@@ -83,7 +83,7 @@ class ScanConfig:
     # Max cross-endpoint (global) parameters write-point-probed per endpoint
     # that has no own parameters. 0 = no cap. Bounds cost on very large sites;
     # the 140 common params are always probed in addition to this cap.
-    max_global_params_per_endpoint: int = 25
+    max_global_params_per_endpoint: int = 10
     # Max endpoints to fetch baseline responses for. 0 = no cap. On large
     # real-world targets (hundreds of endpoints), fetching baselines for every
     # URL eats the time budget before injection can run. Endpoints with

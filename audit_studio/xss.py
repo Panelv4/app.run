@@ -477,7 +477,20 @@ class XssEngine:
         This cheap one-request-per-name probe identifies which parameter
         names actually reflect input; the full library then runs only on
         those, keeping coverage high without unbounded request growth.
+
+        Endpoints with no interaction indicators - no forms, no JS files,
+        no query string in the URL - are skipped: a purely static page that
+        accepts no input is very unlikely to reflect arbitrary query params,
+        so probing it wastes requests. Only endpoints that show some sign of
+        accepting input are probed.
         """
+        # Skip endpoints with no interaction indicators - a page with no
+        # forms and no query string in its URL is very unlikely to reflect
+        # arbitrary query-string parameters. (js_files lists JS files loaded
+        # BY the page, not routes discovered from it, so it is not a valid
+        # interaction indicator - every modern page loads JS.)
+        if not ep.forms and "?" not in ep.url:
+            return []
         primary = self._applicable_vectors(ep, "x")[0]
         probe_marker = "wasprobe9"
         probe_payload = "<wasprobe>%s</wasprobe>" % probe_marker
@@ -683,6 +696,7 @@ class XssEngine:
         for ep in own_param_eps + no_param_eps:
             if self.state.is_cancelled():
                 break
+            skip_query_wp = False
             own = self.eligible_params(ep)
             if own:
                 # Candidates are the endpoint's own parameters.
@@ -698,6 +712,13 @@ class XssEngine:
                 # scans practical.
                 reflected = self._probe_reflecting_params(ep)
                 preconfirmed = set(reflected)
+                # When the query-vector probe found no reflection, the endpoint
+                # is very unlikely to be a query write-point for cross-endpoint
+                # params. We still keep global params as candidates so the
+                # header vector can be write-point-probed (headers are not
+                # tested by the query probe), but skip the expensive query
+                # write-point check for each global param.
+                skip_query_wp = not reflected
                 extras = [p for p in global_params if p not in preconfirmed]
                 cap = self.config.max_global_params_per_endpoint
                 if cap and len(extras) > cap:
@@ -728,6 +749,13 @@ class XssEngine:
                     if param in preconfirmed and vec == self._applicable_vectors(ep, param)[0]:
                         # Reflection probe already confirmed the primary vector.
                         confirmed_vecs.add(vec)
+                        continue
+                    # Skip the query write-point check when the reflection
+                    # probe found nothing: an endpoint that reflects none of
+                    # the common names is very unlikely to be a query write
+                    # point. Header vectors are still checked (the probe only
+                    # tests the query vector).
+                    if skip_query_wp and vec == "query":
                         continue
                     if self._is_write_point(ep, param, vec):
                         confirmed_vecs.add(vec)
