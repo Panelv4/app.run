@@ -179,6 +179,10 @@ class Handler(BaseHTTPRequestHandler):
                              "running": _runner.is_running()})
             return
 
+        if path == "/api/dom_xss":
+            self._send_json(dict(state.dom_xss_findings) if state else {})
+            return
+
         if path == "/api/endpoints":
             self._send_json(self._paginate(state.endpoints() if state else [], qs,
                                            lambda e: e.to_dict(),

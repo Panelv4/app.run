@@ -201,6 +201,28 @@ label input { display: block; width: 100%; margin-top: 5px; background: var(--bg
   gap: 8px;
   margin-bottom: 6px;
 }
+/* DOM XSS view */
+.domxss-script {
+  background: var(--bg-2);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 12px;
+  margin-bottom: 10px;
+}
+.domxss-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.domxss-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 8px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.domxss-grid b { color: var(--text); }
 .notify-toast .ntoast-badge {
   font-size: 10px;
   font-weight: 700;

@@ -89,7 +89,7 @@ async function pollNotifications() {
 
 const VIEW_TITLES = {
   overview: "Overview", endpoints: "Endpoint Discovery", dataleaks: "Data Leak Intelligence",
-  vulns: "Vulnerabilities", xss: "XSS Intelligence", sqli: "SQLi Intelligence", http: "HTTP Response Intelligence",
+  vulns: "Vulnerabilities", xss: "XSS Intelligence", domxss: "DOM XSS Analysis", sqli: "SQLi Intelligence", http: "HTTP Response Intelligence",
   access: "Access Control", headers: "Security Headers & Cookies",
   forms: "Forms & Parameters", activity: "Scan Activity", reports: "Reports & Exports",
 };
@@ -243,6 +243,41 @@ const VIEWS = {
       { key: "notes", label: "Notes" },
     ],
   }),
+  domxss: async () => {
+    const data = await api("/api/dom_xss");
+    const paths = Object.keys(data || {}).sort();
+    if (!paths.length) {
+      $(\"content\").innerHTML = '<div class="panel">No DOM XSS indicators found. The crawler analyzes inline scripts for untrusted-data sources (location.href, document.URL) flowing into executable sinks (innerHTML, eval, document.write).</div>';
+      return;
+    }
+    const cards = paths.map((path) => {
+      const findings = data[path];
+      const flows = findings.filter((f) => f.has_flow);
+      const badge = flows.length
+        ? '<span class="sev-tag high">potential flow</span>'
+        : '<span class="sev-tag low">source + sink</span>';
+      const scripts = findings.map((f, i) => `
+        <div class="domxss-script">
+          <div class="domxss-head">
+            <span class="badge type-js_execution">Script ${f.script_index + 1}</span>
+            ${f.has_flow ? '<span class="sev-tag high">controlled variable flows to sink</span>' : '<span class="sev-tag low">source and sink present</span>'}
+          </div>
+          <div class="domxss-grid">
+            <div><b>Source lines:</b> ${f.source_lines.join(", ") || "—"}</div>
+            <div><b>Sink lines:</b> ${f.sink_lines.join(", ") || "—"}</div>
+            <div><b>Controlled vars:</b> ${f.controlled_variables.length ? f.controlled_variables.join(", ") : "—"}</div>
+          </div>
+        </div>`).join("");
+      return `<div class="panel">
+        <h3>${esc(path)} ${badge}</h3>
+        <div style="margin-bottom:10px;color:var(--muted)">${findings.length} script(s) with source→sink indicators</div>
+        ${scripts}
+      </div>`;
+    }).join("");
+    $(\"content\").innerHTML = `
+      <div class="panel"><p style="color:var(--muted)">DOM XSS analysis scans inline JavaScript for <b>sources</b> (location.href, document.URL, window.name) and <b>sinks</b> (innerHTML, eval, document.write). When a controlled variable flows from a source to a sink, the page is flagged for manual review. JavaScript is never executed — this is static analysis only.</p></div>
+      ${cards}`;
+  },
   sqli: tableView({
     key: "sqli", endpoint: "/api/sqli", statusFilter: ["executed", "inconclusive", "blocked", "skipped", "failed"],
     columns: [
