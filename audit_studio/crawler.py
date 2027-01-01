@@ -7,6 +7,7 @@ files. JavaScript is never executed.
 """
 from __future__ import annotations
 
+import re
 import threading
 from collections import deque
 from typing import Dict, List, Optional, Set
@@ -29,6 +30,7 @@ from .normalize import (
     add_param,
 )
 from .sitemap import parse_sitemap, parse_robots, robots_allows
+from .domdetect import analyze_dom_xss
 from .state import ScanState
 
 # Well-known same-origin configuration / discovery files to probe.
@@ -52,7 +54,7 @@ _CLASSIFY_KEYWORDS = {
     "api": ("api", "rest", "graphql", "json", "v1", "v2"),
     "admin": ("admin", "manage", "dashboard", "console"),
     "auth": ("login", "auth", "session", "token", "oauth", "register", "signup"),
-    "user": ("user", "account", "profile", "me", "member"),
+    "user": ("user", "account", "profile", "member"),
     "static": (".css", ".js", ".png", ".jpg", ".svg", ".ico", ".woff", ".map"),
 }
 
@@ -68,13 +70,21 @@ def classify(path: str, content_type: str = "") -> str:
     # Discovery / config files are never injection targets.
     if p in _CONFIG_PATHS:
         return "config"
+    # Check static extensions FIRST — a CSS file like /css/meanmenu.css must
+    # never be classified as "user" because "me" appears as a substring.
+    if p.endswith((".css", ".js", ".png", ".jpg", ".jpeg", ".svg", ".ico",
+                   ".woff", ".woff2", ".ttf", ".eot", ".map", ".gif", ".webp",
+                   ".mp4", ".xlsx", ".pdf")):
+        return "static"
+    # Use word-boundary matching for keywords so "me" in "fontawesome" or
+    # "me" in "homework" doesn't trigger a false "user" classification.
+    # Split the path into segments and match keywords as whole words.
+    segments = re.split(r"[/_\-.]", p)
     for kind, keywords in _CLASSIFY_KEYWORDS.items():
-        if any(kw in p for kw in keywords):
+        if any(kw in segments for kw in keywords):
             return kind
     if "json" in ct or "javascript" in ct or "xml" in ct:
         return "api"
-    if p.endswith((".css", ".js", ".png", ".jpg", ".svg", ".ico", ".woff", ".map")):
-        return "static"
     if p in ("/robots.txt", "/sitemap.xml", "/sitemap_index.xml"):
         return "config"
     return "page"
@@ -198,12 +208,75 @@ class DeepEndpointDiscovery:
         js_files: List[str] = []
         forms: List[Dict] = []
 
+        # DOM XSS source/sink detection (xsstrike-style): analyze inline
+        # scripts for untrusted-data sources (location.href, document.URL)
+        # flowing into executable sinks (innerHTML, eval, document.write).
+        # Results are logged as activity and stored on the endpoint for the
+        # injection/data-leak engines to reference.
+        if "html" in ct.lower() or ct == "" and "<" in resp.body[:200]:
+            dom_findings = analyze_dom_xss(resp.body)
+            if dom_findings:
+                self.state.log_activity(
+                    f"DOM XSS indicators on {path_of(url)}: "
+                    f"{len(dom_findings)} script(s) with source→sink flow",
+                    "warn",
+                )
+                dom_details = []
+                for f in dom_findings:
+                    dom_details.append({
+                        "script_index": f["script_index"],
+                        "source_lines": f["source_lines"],
+                        "sink_lines": f["sink_lines"],
+                        "controlled_variables": f["controlled_variables"],
+                        "has_flow": f["has_flow"],
+                    })
+                # stash on state for the scanner to pick up
+                self.state.dom_xss_findings.setdefault(path_of(url), dom_details)  # type: ignore[attr-defined]
+
+        # xsstrike-style: any URL with "=" in it has GET parameters. Create
+        # a synthetic form entry so the injection engines treat the endpoint's
+        # own query params as form fields (xsstrike's photon() does exactly
+        # this: `if '=' in target: forms.append({'action': url, 'method': 'get'})`).
+        if "?" in url and "=" in url and not any(
+            f.get("action") == path_of(url) for f in forms
+        ):
+            inps = []
+            for name, _val in __import__("urllib.parse", fromlist=["parse_qsl"]).parse_qsl(
+                urlsplit(url).query, keep_blank_values=True
+            ):
+                inps.append({"name": name, "value": ""})
+            if inps:
+                record = FormRecord(
+                    endpoint_url=normalize_url(url),
+                    action=path_of(url),
+                    method="GET",
+                    fields=inps,
+                    has_password=False,
+                )
+                self.state.add_form(record)
+                forms.append(record.to_dict())
+
         # JSON responses: extract embedded URLs and record
         if "json" in ct.lower():
             for jurl in self._fetch_json_urls(resp.body, url, "json_response", depth):
                 self._add_endpoint(jurl, source="json_response", depth=depth,
                                    status=None, content_type="")
                 self._enqueue(jurl, depth + 1, "json_response")
+
+        # XML responses: sitemap files (sitemap.xml, sitemap_N.xml, etc.)
+        # contain URL lists. When the crawler follows a sitemap index to a
+        # sub-sitemap, the XML body must be parsed to extract the real page
+        # URLs — otherwise only the index URLs are discovered and the actual
+        # pages are never crawled.
+        if "xml" in ct.lower() or (ct == "" and "<" in resp.body[:200] and "<?xml" in resp.body[:200]):
+            for loc in parse_sitemap(resp.body):
+                lurl = absolute(loc, url)
+                if lurl and self.config.is_in_scope(lurl):
+                    self._add_endpoint(lurl, source="sitemap", depth=depth,
+                                       status=None, content_type=ct,
+                                       classification=classify(path_of(lurl)))
+                    if normalize_url(lurl) not in self._visited:
+                        self._enqueue(lurl, depth + 1, "sitemap")
 
         # HTML pages: parse links, forms, scripts, inline JS
         if "html" in ct.lower() or ct == "" and "<" in resp.body[:200]:
@@ -234,7 +307,7 @@ class DeepEndpointDiscovery:
                     method=record.method,
                     params=fparams,
                     source="html_form",
-                    status=resp.status,
+                    status=None,
                     content_type=ct,
                     response_size=size,
                     depth=depth,
@@ -257,7 +330,7 @@ class DeepEndpointDiscovery:
                             self.state.add_discovered_param(rp)
                         self._add_endpoint(
                             rurl, source="inline_javascript", depth=depth,
-                            status=resp.status, content_type=ct,
+                            status=None, content_type=ct,
                             params=query_params_from_url(rurl),
                         )
                         self._enqueue(rurl, depth + 1, "inline_javascript")
@@ -273,7 +346,7 @@ class DeepEndpointDiscovery:
                         self.state.add_discovered_param(name)
                     self._add_endpoint(
                         murl, source="meta_refresh", depth=depth,
-                        status=resp.status, content_type=ct, params=mparams,
+                        status=None, content_type=ct, params=mparams,
                     )
                     self._enqueue(murl, depth + 1, "meta_refresh")
 
@@ -288,7 +361,7 @@ class DeepEndpointDiscovery:
                 self._add_endpoint(
                     lurl, source="html_link", depth=depth,
                     params=link_params,
-                    status=resp.status, content_type=ct, response_size=size,
+                    status=None, content_type=ct, response_size=size,
                     classification=classify(path_of(lurl)),
                 )
                 if lurl not in self._visited:
@@ -337,9 +410,13 @@ class DeepEndpointDiscovery:
                 rparams = query_params_from_url(rurl)
                 for name in rparams:
                     self.state.add_discovered_param(name)
+                # Route templates discovered in JS are unfetched — leave
+                # status as None so the injection engines skip them (no baseline
+                # response exists to compare against). They are still enqueued
+                # for crawling; once fetched, their real status is recorded.
                 self._add_endpoint(
                     rurl, source="javascript_file", depth=depth,
-                    status=resp.status, content_type=resp.content_type,
+                    status=None, content_type=resp.content_type,
                     classification=classify(path_of(rurl), resp.content_type),
                     params=rparams,
                 )
@@ -365,8 +442,11 @@ class DeepEndpointDiscovery:
         for loc in parse_sitemap(resp.body):
             lurl = absolute(loc, base_origin)
             if lurl and self.config.is_in_scope(lurl):
+                # Sitemap URLs are listed, not fetched — leave status=None so
+                # they are treated as unfetched (skipped by injection until
+                # the crawler actually visits them).
                 self._add_endpoint(lurl, source="sitemap", depth=0,
-                                   status=resp.status, content_type=resp.content_type,
+                                   status=None, content_type=resp.content_type,
                                    classification=classify(path_of(lurl)))
                 self._enqueue(lurl, 1, "sitemap")
 
@@ -385,7 +465,10 @@ class DeepEndpointDiscovery:
             if dis and dis != "/":
                 cand = base_origin + dis
                 if self.config.is_in_scope(cand):
+                    # Robots disallow paths are listed, not fetched — leave
+                    # status=None so they are skipped until crawled.
                     self._add_endpoint(cand, source="robots_txt", depth=0,
+                                       status=None,
                                        classification=classify(path_of(dis)))
 
     # ------------------------------------------------------------------ #

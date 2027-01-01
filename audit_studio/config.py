@@ -26,7 +26,7 @@ class ScanConfig:
     # --- Crawl limits ----------------------------------------------------
     max_pages: int = 150
     max_depth: int = 4
-    max_js_files: int = 60
+    max_js_files: int = 30
     max_endpoints: int = 400
 
     # --- Network behavior -----------------------------------------------
@@ -48,6 +48,16 @@ class ScanConfig:
     xss_cases_per_param: int = 0
     # 0 = use the full SQLi payload library
     sqli_cases_per_param: int = 0
+    # Hard cap on injection cases per endpoint+param combo. 0 = unlimited.
+    # Prevents the full 20,000+ payload library from being fired at every
+    # endpoint×param×vector combination, which causes massive repetition on
+    # sites with many endpoints. A bounded default keeps coverage high while
+    # eliminating redundant probes on the same endpoint.
+    max_cases_per_endpoint_param: int = 300
+    # Global cap on total injection test requests across the entire scan.
+    # 0 = unlimited. Prevents the scan from sending an unbounded number of
+    # requests when many endpoints × params × vectors are tested.
+    max_total_test_requests: int = 5000
     rate_limit_pause: float = 3.0   # pause when 429 observed (seconds)
     # 0 = unlimited (honors the full per-parameter case library); >0 caps requests
     max_test_requests_per_endpoint: int = 0
@@ -83,7 +93,12 @@ class ScanConfig:
     # Max cross-endpoint (global) parameters write-point-probed per endpoint
     # that has no own parameters. 0 = no cap. Bounds cost on very large sites;
     # the 140 common params are always probed in addition to this cap.
-    max_global_params_per_endpoint: int = 0
+    max_global_params_per_endpoint: int = 10
+    # Max endpoints to fetch baseline responses for. 0 = no cap. On large
+    # real-world targets (hundreds of endpoints), fetching baselines for every
+    # URL eats the time budget before injection can run. Endpoints with
+    # parameters are prioritised first; the cap keeps the scan practical.
+    max_baseline_fetches: int = 0
 
     def origins(self) -> List[str]:
         """Return the set of authorized origins for this scan."""

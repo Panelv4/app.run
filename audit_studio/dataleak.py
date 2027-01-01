@@ -22,7 +22,10 @@ from .state import ScanState
 # --------------------------------------------------------------------------- #
 # Patterns
 # --------------------------------------------------------------------------- #
-_EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]{2,}@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+# Email addresses. The TLD must be a real top-level domain (2-6 letters) and
+# the domain must not end in a file extension — otherwise asset filenames
+# such as "arrow@2x.png" or "copilot@2x.svg" are falsely matched as emails.
+_EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]{2,}@[A-Za-z0-9-]+\.[A-Za-z]{2,6}\b")
 # Phone numbers require space/hyphen separators (NOT dots, which are decimal
 # separators in CSS/JS values) and a 3-3-4 digit structure with optional
 # country code. Bare digit runs, decimals and year-ranges do not match.
@@ -69,7 +72,10 @@ _DB_ID_RE = re.compile(r"\b(?:user|user_id|uid|account|customer|member)[_id]?\s*
 _DEBUG_RE = re.compile(
     r"(?i)(\"?(?:debug|dev_mode|developer_mode|verbose|environment|app_env)\"?\s*[:=]\s*\"?(?:true|1|on|production|staging|development)\"?)"
 )
-_GRAPHQL_RE = re.compile(r"(?i)(graphql|/graphql|__schema|__type)")
+# GraphQL API exposure: only flag actual endpoint indicators (a /graphql
+# path or introspection markers). Bare "GraphQL" text in HTML/JS/docs is
+# not an exposed API — it is documentation or a library reference.
+_GRAPHQL_RE = re.compile(r"(?i)(/graphql\b|__schema|__type|graphql\s*:\s*\{)")
 
 _MAIL_DOMAINS = {
     "gmail.com": "Gmail",
@@ -197,10 +203,19 @@ class DataLeakEngine:
         # leaks, so they are skipped.
         _path = (ep.path or "").lower()
         _is_security_txt = _path.endswith(".well-known/security.txt") or _path.endswith("/security.txt")
+        # Asset filename extensions that, if matched as an email "domain",
+        # indicate a false positive (e.g. arrow@2x.png, icon@2x.svg).
+        _asset_ext = re.compile(
+            r"\.(?:png|jpe?g|gif|svg|webp|ico|css|js|woff2?|ttf|otf|eot|"
+            r"mp4|webm|mp3|wav|pdf|zip|tar|gz|rar|7z|exe|dll|so|bin)$",
+            re.IGNORECASE,
+        )
         for m in _EMAIL_RE.finditer(body):
             email = m.group(0)
             domain = email.split("@", 1)[1].lower()
             if _is_reserved_email_domain(domain) or _is_security_txt:
+                continue
+            if _asset_ext.search(domain):
                 continue
             cat = "Email Exposure"
             conf = "High" if _is_public_email_domain(domain) else "Medium"

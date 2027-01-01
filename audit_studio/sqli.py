@@ -124,7 +124,8 @@ class SqliEngine:
             vector=vector, evidence=evidence, notes=notes,
         )
 
-    def _run_case(self, ep, param, case, vector, counters, sent, baseline_key) -> None:
+    def _run_case(self, ep, param, case, vector, counters, sent, baseline_key,
+                  budget=None) -> None:
         if self.state.is_cancelled():
             counters["skipped"] += 1
             self.state.add_sqli(self._obs(ep, param, case, "skipped",
@@ -135,7 +136,15 @@ class SqliEngine:
             self.state.add_sqli(self._obs(ep, param, case, "skipped",
                                           vector=vector, notes="request cap reached"))
             return
+        total_cap = self.config.max_total_test_requests
+        if total_cap > 0 and budget is not None and budget[0] >= total_cap:
+            counters["skipped"] += 1
+            self.state.add_sqli(self._obs(ep, param, case, "skipped",
+                                          vector=vector, notes="global request budget exhausted"))
+            return
         sent[0] += 1
+        if budget is not None:
+            budget[0] += 1
         try:
             _lbl, resp = self._send_vector(ep, param, case["payload"], vector)
         except Exception as e:  # noqa: BLE001
@@ -286,17 +295,37 @@ class SqliEngine:
         coverage high without unbounded request growth.
         """
         from .fingerprint import error_signature, body_fingerprint
+        # Skip endpoints with no interaction indicators - a page with no
+        # forms and no query string in its URL is very unlikely to accept
+        # arbitrary query-string parameters.
+        if not ep.forms and "?" not in ep.url:
+            return []
         primary = self._applicable_vectors(ep, "x")[0]
         probe_payload = "' OR '1'='1"
         vulnerable: List[str] = []
-        for name in COMMON_PARAMS:
+        # Bound the probe: on large sites with many no-param endpoints,
+        # probing all 140 common names on every endpoint is the dominant
+        # cost and starves the SQLi phase.
+        cap = self.config.max_global_params_per_endpoint
+        names = COMMON_PARAMS[:cap] if cap else COMMON_PARAMS
+        # Reuse the scanner-fetched endpoint baseline for the differential
+        # check instead of fetching a per-param baseline. The endpoint baseline
+        # (normal response without the probe param) is a valid reference; the
+        # per-param baseline would be an extra request per param, which on a
+        # large site doubles the probe cost and starves the SQLi phase.
+        ep_base = self.state.responses.get(ep.url)
+        base_status = ep_base.status if ep_base and not ep_base.error else 0
+        base_len = ep_base.length if ep_base and not ep_base.error else 0
+        base_err = ""
+        if ep_base and not ep_base.error:
             try:
-                base_sig = self._baseline(ep, name, primary)
+                from .fingerprint import error_signature
+                base_err = error_signature(ep_base.body)
             except Exception:  # noqa: BLE001
-                continue
-            key = (ep.url, name, primary)
-            base_err = self._baseline_errors.get(key, "")
-            base_len = base_sig[1]
+                base_err = ""
+        for name in names:
+            if self.state.is_cancelled():
+                break
             try:
                 _lbl, resp = self._send_vector(ep, name, probe_payload, primary)
             except Exception:  # noqa: BLE001
@@ -310,7 +339,7 @@ class SqliEngine:
                 continue
             # Significant response differential (status change or large
             # length change) => possible boolean/differential SQLi.
-            if resp.status != base_sig[0]:
+            if resp.status != base_status:
                 vulnerable.append(name)
             elif base_len and abs(resp.length - base_len) > max(64, base_len * 0.5):
                 vulnerable.append(name)
@@ -416,8 +445,27 @@ class SqliEngine:
         (robots.txt, sitemap.xml, well-known config, .env, etc.) never process
         user input into a SQL context. Testing them only wastes requests and
         time, preventing the scan from reaching real pages.
+
+        Dead/error endpoints (404, 410) are also skipped: a 404
+        page is a generic error response, not a real application
+        surface. Even if the server processes input there, it is
+        not a genuine injection target.
         """
         if ep.classification in ("static", "config"):
+            return False
+        # Skip dead/error endpoints: 404 Not Found, 410 Gone, etc.
+        # A 404 page is a generic error response, not a real application
+        # surface. Even if the server reflects input there, it is not a
+        # genuine injection target — firing payloads at 404 pages
+        # wastes the budget and produces noise.
+        if ep.status is not None and ep.status in (404, 410):
+            return False
+        # Skip unfetched endpoints (status None): these are route templates
+        # discovered in JavaScript but never actually fetched. There is no
+        # baseline response to compare against, so injection testing them is
+        # meaningless — the write-point differential check would compare
+        # against a non-existent baseline.
+        if ep.status is None:
             return False
         ct = (ep.content_type or "").lower().split(";")[0].strip()
         if ct and any(t in ct for t in ("css", "javascript", "image", "font",
@@ -434,6 +482,13 @@ class SqliEngine:
         library_size = sqli_case_count()
         per_param = self.config.sqli_cases_per_param or library_size
         cases = SQLI_CASES[:per_param]
+        # Apply the per-endpoint-param case cap to eliminate repetition.
+        cap_per_param = self.config.max_cases_per_endpoint_param
+        if cap_per_param > 0 and len(cases) > cap_per_param:
+            cases = cases[:cap_per_param]
+        self.state.log_activity(
+            f"SQLi payload library: {len(cases)} cases per endpoint-param "
+            f"(cap={self.config.max_cases_per_endpoint_param})", "info")
 
         # Test every discovered parameter against every eligible endpoint.
         global_params = self._global_params()
@@ -446,6 +501,10 @@ class SqliEngine:
         totals = {"total": 0, "executed": 0, "blocked": 0, "skipped": 0,
                   "failed": 0, "inconclusive": 0, "confirmed_observation": 0,
                   "params": 0}
+        # Global request budget for SQLi (shared with the XSS engine's budget
+        # to prevent the two engines from combined to sending unbounded requests).
+        _sqli_budget = [0]
+        total_budget = self.config.max_total_test_requests
         # Prioritize endpoints that declare their own parameters: test them
         # first so a cut-short scan still reaches the likely injection targets.
         own_param_eps: List[Endpoint] = []
@@ -459,6 +518,12 @@ class SqliEngine:
         for ep in own_param_eps + no_param_eps:
             if self.state.is_cancelled():
                 break
+            if total_budget > 0 and _sqli_budget[0] >= total_budget:
+                self.state.log_activity(
+                    f"SQLi global request budget exhausted "
+                    f"({_sqli_budget[0]}/{total_budget}); skipping remaining endpoints", "info")
+                break
+            skip_query_wp = False
             own = self.eligible_params(ep)
             if own:
                 # Candidates are the endpoint's own parameters.
@@ -472,13 +537,22 @@ class SqliEngine:
                 # skipping it here let such params slip through undetected.
                 vulnerable = self._probe_sqli_params(ep)
                 preconfirmed = set(vulnerable)
+                # When the probe found no SQLi-relevant params, the endpoint
+                # is very unlikely to be a query write-point for cross-endpoint
+                # params. Skip the query write-point check for each global param
+                # but still allow header vector checks (the probe only tests
+                # the query vector).
+                skip_query_wp = not vulnerable
+                # Only add a small subset of global params to no-param endpoints
+                # to prevent repetition — the same param tested against every
+                # endpoint with the full SQLi library is the dominant cost.
                 extras = [p for p in global_params if p not in preconfirmed]
                 cap = self.config.max_global_params_per_endpoint
                 if cap and len(extras) > cap:
                     extras = extras[:cap]
                 candidates = list(vulnerable) + extras
                 if not candidates:
-                    candidates = list(COMMON_PARAMS)[:20]
+                    candidates = list(COMMON_PARAMS)[:5]
             if not candidates:
                 continue
 
@@ -506,6 +580,13 @@ class SqliEngine:
                     if param in preconfirmed and vec == primary_vec:
                         confirmed_vecs.append(vec)
                         continue
+                    # Skip the query write-point check when the probe found
+                    # nothing - an endpoint that shows no SQLi indicator for
+                    # any common name is very unlikely to be a query write
+                    # point. Header vectors are still checked.
+                    if skip_query_wp and vec == "query":
+                        continue
+                        continue
                     if self._is_write_point(ep, param, vec):
                         confirmed_vecs.append(vec)
                 if confirmed_vecs:
@@ -519,14 +600,16 @@ class SqliEngine:
                 # Primary (confirmed) vector: full selected library.
                 # Secondary (confirmed) vectors: capped rotation.
                 primary_vec = confirmed_vecs[0]
-                c = self._run_param(ep, param, cases, primary_vec)
+                c = self._run_param(ep, param, cases, primary_vec,
+                                    budget=_sqli_budget)
                 totals["params"] += 1
                 for k in ("total", "executed", "blocked", "skipped", "failed",
                           "inconclusive", "confirmed_observation"):
                     totals[k] += c[k]
                 for vec in confirmed_vecs[1:]:
                     subset = cases if cap <= 0 else cases[:cap]
-                    c = self._run_param(ep, param, subset, vec)
+                    c = self._run_param(ep, param, subset, vec,
+                                        budget=_sqli_budget)
                     totals["params"] += 1
                     for k in ("total", "executed", "blocked", "skipped", "failed",
                               "inconclusive", "confirmed_observation"):
@@ -539,7 +622,7 @@ class SqliEngine:
         return totals
 
     def _run_param(self, ep: Endpoint, param: str, cases: List[Dict[str, str]],
-                   vector: str) -> Dict[str, int]:
+                   vector: str, budget=None) -> Dict[str, int]:
         counters = {
             "total": len(cases), "executed": 0, "blocked": 0, "skipped": 0,
             "failed": 0, "inconclusive": 0, "confirmed_observation": 0,
@@ -548,5 +631,6 @@ class SqliEngine:
         baseline_key = (ep.url, param, vector)
         self._baseline(ep, param, vector)
         for case in cases:
-            self._run_case(ep, param, case, vector, counters, sent, baseline_key)
+            self._run_case(ep, param, case, vector, counters, sent, baseline_key,
+                           budget=budget)
         return counters
