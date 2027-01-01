@@ -72,6 +72,19 @@ class ScanConfig:
     # is best-effort. Set False to suppress (e.g. unattended runs).
     notify_enabled: bool = True
 
+    # --- Write-point discovery (two-phase injection) ---------------------
+    # Before running the (expensive) injection payload library, probe each
+    # parameter to confirm it is a *write/fill point* — an endpoint+parameter
+    # that accepts user input and reflects it or changes the response.
+    # Injection tests then run ONLY on confirmed write points, so payloads are
+    # never wasted on endpoints/parameters that ignore input (which previously
+    # caused millions of useless payload executions on documentation sites).
+    write_point_filter: bool = True
+    # Max cross-endpoint (global) parameters write-point-probed per endpoint
+    # that has no own parameters. 0 = no cap. Bounds cost on very large sites;
+    # the 140 common params are always probed in addition to this cap.
+    max_global_params_per_endpoint: int = 0
+
     def origins(self) -> List[str]:
         """Return the set of authorized origins for this scan."""
         out: List[str] = []

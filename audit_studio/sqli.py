@@ -316,6 +316,59 @@ class SqliEngine:
                 vulnerable.append(name)
         return vulnerable
 
+    def _is_write_point(self, ep: Endpoint, param: str, vector: str) -> bool:
+        """Return True if ``param`` is a write/fill point on ``ep``.
+
+        A write point is an endpoint+parameter that accepts user input and
+        changes the response (the input flows into the query/handling). The
+        SQLi payload library is only run against confirmed write points;
+        firing it at parameters an endpoint ignores wastes requests and
+        produces noise.
+
+        Detection: send a benign marker and compare the response signature
+        (status, length, body fingerprint) against the baseline for that
+        parameter. A difference means the input is accepted and affects the
+        response — a write point.
+        """
+        marker = "waswrite42"
+        if vector == "header":
+            # Probe each header target: the per-payload rotation maps the
+            # marker to a single target (via crc32), but an endpoint may
+            # reflect only one of the four targets — probing only the
+            # rotated target would falsely reject a genuine write point.
+            # The baseline is a plain GET with no injected header; any
+            # target whose response differs from it is a write point.
+            client = self.state.client
+            try:
+                base_resp = client.request(ep.url, method="GET")
+            except Exception:  # noqa: BLE001
+                return False
+            if base_resp.error and base_resp.status == 0:
+                return False
+            sig_base = (base_resp.status, base_resp.length,
+                        body_fingerprint(base_resp.body))
+            for target in _HEADER_TARGETS:
+                try:
+                    resp = client.request(ep.url, method="GET",
+                                          headers={target: marker})
+                except Exception:  # noqa: BLE001
+                    continue
+                if resp.error and resp.status == 0:
+                    continue
+                sig = (resp.status, resp.length, body_fingerprint(resp.body))
+                if sig != sig_base:
+                    return True
+            return False
+        sig_base = self._baseline(ep, param, vector)
+        try:
+            _lbl, resp = self._send_vector(ep, param, marker, vector)
+        except Exception:  # noqa: BLE001
+            return False
+        if resp.error and resp.status == 0:
+            return False
+        sig = (resp.status, resp.length, body_fingerprint(resp.body))
+        return sig != sig_base
+
     # ------------------------------------------------------------------ #
     def eligible_params(self, ep: Endpoint) -> List[str]:
         params = list(ep.params)
@@ -408,7 +461,9 @@ class SqliEngine:
                 break
             own = self.eligible_params(ep)
             if own:
-                params = own
+                # Candidates are the endpoint's own parameters.
+                candidates = own
+                preconfirmed: set = set()
             else:
                 # No own params: probe for SQLi-relevant params FIRST. This
                 # catches parameters that trigger DB errors / differentials but
@@ -416,18 +471,60 @@ class SqliEngine:
                 # The probe must run even when global_params is non-empty;
                 # skipping it here let such params slip through undetected.
                 vulnerable = self._probe_sqli_params(ep)
-                params = list(vulnerable)
-                for p in global_params:
-                    if p not in params:
-                        params.append(p)
-                if not params:
-                    params = list(COMMON_PARAMS)[:20]
-            if not params:
+                preconfirmed = set(vulnerable)
+                extras = [p for p in global_params if p not in preconfirmed]
+                cap = self.config.max_global_params_per_endpoint
+                if cap and len(extras) > cap:
+                    extras = extras[:cap]
+                candidates = list(vulnerable) + extras
+                if not candidates:
+                    candidates = list(COMMON_PARAMS)[:20]
+            if not candidates:
                 continue
-            for param in params:
-                vectors = self._applicable_vectors(ep, param)
-                cap = self.config.fuzz_cases_per_vector
-                for vec in vectors:
+
+            # ---- Phase 1: write-point discovery ----
+            # Confirm which candidate parameters are actual write/fill points
+            # (accept input and change the response). Parameters the endpoint
+            # ---- Phase 1: write-point discovery (per vector) ----
+            # A write point is an endpoint+param+vector that accepts input
+            # and changes the response. Each injection vector is confirmed
+            # independently — an endpoint may ignore query params yet reflect
+            # a header, so a single primary-vector check is not enough. The
+            # SQLi library is never fired at a non-write-point vector.
+            # Probe-confirmed params are pre-confirmed on the primary vector;
+            # other vectors are checked.
+            # ---- Phase 2: injection on confirmed write-point vectors ----
+            confirmed: Dict[str, List[str]] = {}
+            for param in candidates:
+                vecs = self._applicable_vectors(ep, param)
+                if not self.config.write_point_filter:
+                    confirmed[param] = vecs
+                    continue
+                confirmed_vecs: List[str] = []
+                primary_vec = vecs[0]
+                for vec in vecs:
+                    if param in preconfirmed and vec == primary_vec:
+                        confirmed_vecs.append(vec)
+                        continue
+                    if self._is_write_point(ep, param, vec):
+                        confirmed_vecs.append(vec)
+                if confirmed_vecs:
+                    confirmed[param] = confirmed_vecs
+            if not confirmed:
+                self.state.log_activity(
+                    f"no write points on {ep.path}; skipping SQLi", "info")
+                continue
+            cap = self.config.fuzz_cases_per_vector
+            for param, confirmed_vecs in confirmed.items():
+                # Primary (confirmed) vector: full selected library.
+                # Secondary (confirmed) vectors: capped rotation.
+                primary_vec = confirmed_vecs[0]
+                c = self._run_param(ep, param, cases, primary_vec)
+                totals["params"] += 1
+                for k in ("total", "executed", "blocked", "skipped", "failed",
+                          "inconclusive", "confirmed_observation"):
+                    totals[k] += c[k]
+                for vec in confirmed_vecs[1:]:
                     subset = cases if cap <= 0 else cases[:cap]
                     c = self._run_param(ep, param, subset, vec)
                     totals["params"] += 1
