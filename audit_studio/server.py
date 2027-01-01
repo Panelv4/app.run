@@ -354,13 +354,37 @@ class Handler(BaseHTTPRequestHandler):
                 "items": [mapper(i) for i in page_items]}
 
 
+import socket as _socket
+
+
 def create_server(host: str = "127.0.0.1", port: int = 8765) -> ThreadingHTTPServer:
     return ThreadingHTTPServer((host, port), Handler)
 
 
+def _find_free_port(host: str, preferred: int, max_try: int = 50) -> int:
+    """Return a free TCP port, starting at *preferred* and scanning upward."""
+    for p in range(preferred, preferred + max_try):
+        with _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM) as s:
+            s.setsockopt(_socket.SOL_SOCKET, _socket.SO_REUSEADDR, 1)
+            try:
+                s.bind((host, p))
+                return p
+            except OSError:
+                continue
+    return preferred
+
+
 def run_server(host: str = "127.0.0.1", port: int = 8765) -> None:
-    server = create_server(host, port)
-    print(f"{__product__} {__version__} running at http://{host}:{port}", flush=True)
+    # If the preferred port is already in use (e.g. a previous run did not
+    # release it), automatically scan for the next free port so the
+    # standalone always starts instead of crashing with OSError 98.
+    actual_port = port
+    try:
+        server = create_server(host, port)
+    except OSError:
+        actual_port = _find_free_port(host, port + 1)
+        server = create_server(host, actual_port)
+    print(f"{__product__} {__version__} running at http://{host}:{actual_port}", flush=True)
     print("Local UI only — bind to 127.0.0.1. Do not expose to untrusted networks.", flush=True)
     try:
         server.serve_forever()
