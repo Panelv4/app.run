@@ -51,8 +51,8 @@ BOOTSTRAP = r'''
 import os as _os, sys as _sys, tempfile as _tempfile, traceback as _tb
 
 def _bootstrap_err(msg):
-    sys.stderr.write("WEB AUDIT STUDIO ERROR: %s\n" % msg)
-    sys.stderr.flush()
+    _sys.stderr.write("WEB AUDIT STUDIO ERROR: %s\n" % msg)
+    _sys.stderr.flush()
 
 try:
     _EMBEDDED_MODULES = MODULES_PLACEHOLDER
