@@ -205,6 +205,21 @@ class DeepEndpointDiscovery:
                                    status=None, content_type="")
                 self._enqueue(jurl, depth + 1, "json_response")
 
+        # XML responses: sitemap files (sitemap.xml, sitemap_N.xml, etc.)
+        # contain URL lists. When the crawler follows a sitemap index to a
+        # sub-sitemap, the XML body must be parsed to extract the real page
+        # URLs — otherwise only the index URLs are discovered and the actual
+        # pages are never crawled.
+        if "xml" in ct.lower() or (ct == "" and "<" in resp.body[:200] and "<?xml" in resp.body[:200]):
+            for loc in parse_sitemap(resp.body):
+                lurl = absolute(loc, url)
+                if lurl and self.config.is_in_scope(lurl):
+                    self._add_endpoint(lurl, source="sitemap", depth=depth,
+                                       status=None, content_type=ct,
+                                       classification=classify(path_of(lurl)))
+                    if normalize_url(lurl) not in self._visited:
+                        self._enqueue(lurl, depth + 1, "sitemap")
+
         # HTML pages: parse links, forms, scripts, inline JS
         if "html" in ct.lower() or ct == "" and "<" in resp.body[:200]:
             parsed = parse_html(resp.body, url)
