@@ -55,6 +55,11 @@ class ScanState:
         # across all endpoints rather than relying on a fixed name list.
         self._discovered_params: set = set()
 
+        # DOM XSS source→sink analysis results (path -> list of finding dicts).
+        # Populated by the crawler's analyze_dom_xss pass and surfaced in
+        # reports for manual review.
+        self.dom_xss_findings: Dict[str, List[Dict[str, Any]]] = {}
+
         self.cancelled = False
         self.status = "running"
         self.started_at = self.created_at
@@ -303,6 +308,7 @@ class ScanState:
                 "counts": self.summary().to_dict(),
                 "activity": list(self._activity),
                 "errors": list(self._errors),
+                "dom_xss": dict(self.dom_xss_findings),
             }
 
     def summary(self) -> ScanSummary:

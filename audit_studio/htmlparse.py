@@ -89,11 +89,53 @@ class _LinkCollector(HTMLParser):
         self.handle_starttag(tag, attrs)
 
 
+def _regex_extract_links(html: str) -> List[str]:
+    """Broad regex link extraction (xsstrike-style).
+
+    Catches every ``href`` / ``src`` / ``data`` / ``action`` attribute on ANY
+    tag — not just ``<a>``, ``<link>``, ``<iframe>``, ``<embed>``, ``<object>``
+    as the HTMLParser does. Many SPA frameworks and template engines emit
+    links in non-standard tag/attribute combinations that the strict parser
+    misses. This mirrors xsstrike's ``photon()`` which uses
+    ``re.findall(r'<[aA].*href=[\"\\']{0,1}(.*?)[\"\\']', response)``.
+
+    The regex is intentionally permissive: it matches ``href="..."``,
+    ``src='...'``, ``data="..."`` etc. on any tag.
+    """
+    found: List[str] = []
+    if not html:
+        return found
+    # href/src/data/action/poster/formaction on any tag
+    pattern = re.compile(
+        r"""(?:href|src|data|action|poster|formaction)"""
+        r"""\s*=\s*["']([^"']+)["']""",
+        re.IGNORECASE,
+    )
+    for m in pattern.finditer(html):
+        found.append(m.group(1))
+    # Also catch single-quoted and unquoted attribute values (xsstrike style)
+    # unquoted: href=/path  src=http://...
+    pattern_unquoted = re.compile(
+        r"""(?:href|src|data|action|poster|formaction)"""
+        r"""\s*=\s*(?![\"'])([^\s>"'<]+)""",
+        re.IGNORECASE,
+    )
+    for m in pattern_unquoted.finditer(html):
+        found.append(m.group(1))
+    return found
+
+
 def parse_html(html: str, base: str = "") -> Dict[str, Any]:
     """Parse HTML and return links/forms/scripts/inline JS/events.
 
     ``base`` is accepted for API symmetry; URL resolution is performed by the
     caller via :func:`audit_studio.normalize.absolute`.
+
+    In addition to the strict HTMLParser extraction, a broad regex pass
+    (:func:`_regex_extract_links`, xsstrike-style) catches URL references in
+    ``href``/``src``/``data``/``action`` attributes on any tag. The two
+    result sets are merged and de-duplicated so the crawler discovers every
+    link a page references.
     """
     collector = _LinkCollector()
     try:
@@ -112,8 +154,20 @@ def parse_html(html: str, base: str = "") -> Dict[str, Any]:
         if text:
             collector.inline_scripts.append(text)
 
+    # Merge strict parser links with broad regex extraction (xsstrike style)
+    all_links = list(collector.links)
+    for link in _regex_extract_links(html or ""):
+        all_links.append(link)
+    # de-dup preserving order
+    seen = set()
+    deduped_links = []
+    for l in all_links:
+        if l not in seen:
+            seen.add(l)
+            deduped_links.append(l)
+
     return {
-        "links": collector.links,
+        "links": deduped_links,
         "forms": collector.forms,
         "script_srcs": collector.script_srcs,
         "inline_scripts": collector.inline_scripts,

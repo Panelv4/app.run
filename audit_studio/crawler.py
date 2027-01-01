@@ -29,6 +29,7 @@ from .normalize import (
     add_param,
 )
 from .sitemap import parse_sitemap, parse_robots, robots_allows
+from .domdetect import analyze_dom_xss
 from .state import ScanState
 
 # Well-known same-origin configuration / discovery files to probe.
@@ -197,6 +198,54 @@ class DeepEndpointDiscovery:
             self.state.add_discovered_param(name)
         js_files: List[str] = []
         forms: List[Dict] = []
+
+        # DOM XSS source/sink detection (xsstrike-style): analyze inline
+        # scripts for untrusted-data sources (location.href, document.URL)
+        # flowing into executable sinks (innerHTML, eval, document.write).
+        # Results are logged as activity and stored on the endpoint for the
+        # injection/data-leak engines to reference.
+        if "html" in ct.lower() or ct == "" and "<" in resp.body[:200]:
+            dom_findings = analyze_dom_xss(resp.body)
+            if dom_findings:
+                self.state.log_activity(
+                    f"DOM XSS indicators on {path_of(url)}: "
+                    f"{len(dom_findings)} script(s) with source→sink flow",
+                    "warn",
+                )
+                dom_details = []
+                for f in dom_findings:
+                    dom_details.append({
+                        "script_index": f["script_index"],
+                        "source_lines": f["source_lines"],
+                        "sink_lines": f["sink_lines"],
+                        "controlled_variables": f["controlled_variables"],
+                        "has_flow": f["has_flow"],
+                    })
+                # stash on state for the scanner to pick up
+                self.state.dom_xss_findings.setdefault(path_of(url), dom_details)  # type: ignore[attr-defined]
+
+        # xsstrike-style: any URL with "=" in it has GET parameters. Create
+        # a synthetic form entry so the injection engines treat the endpoint's
+        # own query params as form fields (xsstrike's photon() does exactly
+        # this: `if '=' in target: forms.append({'action': url, 'method': 'get'})`).
+        if "?" in url and "=" in url and not any(
+            f.get("action") == path_of(url) for f in forms
+        ):
+            inps = []
+            for name, _val in __import__("urllib.parse", fromlist=["parse_qsl"]).parse_qsl(
+                urlsplit(url).query, keep_blank_values=True
+            ):
+                inps.append({"name": name, "value": ""})
+            if inps:
+                record = FormRecord(
+                    endpoint_url=normalize_url(url),
+                    action=path_of(url),
+                    method="GET",
+                    fields=inps,
+                    has_password=False,
+                )
+                self.state.add_form(record)
+                forms.append(record.to_dict())
 
         # JSON responses: extract embedded URLs and record
         if "json" in ct.lower():
