@@ -32,7 +32,7 @@ _PHONE_RE = re.compile(
 )
 _IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
 _INTERNAL_HOST_RE = re.compile(
-    r"\b(?:[a-z0-9-]+\.)+(?:internal|local|corp|intranet|lan|priv|home|test|dev|stage)\b",
+    r"\b(?:[a-z0-9-]+\.)+(?:internal|local|corp|intranet|lan|priv)\b",
     re.IGNORECASE,
 )
 # Only clearly sensitive server-side paths are flagged as infrastructure
@@ -69,7 +69,7 @@ _DB_ID_RE = re.compile(r"\b(?:user|user_id|uid|account|customer|member)[_id]?\s*
 _DEBUG_RE = re.compile(
     r"(?i)(\"?(?:debug|dev_mode|developer_mode|verbose|environment|app_env)\"?\s*[:=]\s*\"?(?:true|1|on|production|staging|development)\"?)"
 )
-_GRAPHQL_RE = re.compile(r"(?i)(graphql|/graphql|__schema|__type|introspection)")
+_GRAPHQL_RE = re.compile(r"(?i)(graphql|/graphql|__schema|__type)")
 
 _MAIL_DOMAINS = {
     "gmail.com": "Gmail",
@@ -79,6 +79,9 @@ _MAIL_DOMAINS = {
     "yahoo.com": "Yahoo",
     "ymail.com": "Yahoo",
 }
+# Reserved documentation TLDs (RFC 2606) — no real mailbox lives here, so
+# an email at these domains is documentation, not an exposure.
+_RESERVED_EMAIL_TLDS = ("example", "test", "invalid", "localhost")
 
 # Severity / confidence / remediation per category.
 _CATEGORY_META: Dict[str, Dict[str, str]] = {
@@ -107,6 +110,12 @@ _CATEGORY_META: Dict[str, Dict[str, str]] = {
         "remediation": "Enforce server-side authorization on data endpoints, add ownership checks, and ensure one account cannot read another account's records.",
     },
 }
+
+
+def _is_reserved_email_domain(domain: str) -> bool:
+    """True if the domain is a reserved documentation TLD (RFC 2606)."""
+    d = domain.lower()
+    return any(d == tld or d.endswith("." + tld) for tld in _RESERVED_EMAIL_TLDS)
 
 
 def _is_public_email_domain(domain: str) -> bool:
@@ -183,9 +192,16 @@ class DataLeakEngine:
             )
 
         # A. Email exposure
+        # security.txt (RFC 9116) is a deliberate, standardised security
+        # contact disclosure — emails published there are intentional, not
+        # leaks, so they are skipped.
+        _path = (ep.path or "").lower()
+        _is_security_txt = _path.endswith(".well-known/security.txt") or _path.endswith("/security.txt")
         for m in _EMAIL_RE.finditer(body):
             email = m.group(0)
             domain = email.split("@", 1)[1].lower()
+            if _is_reserved_email_domain(domain) or _is_security_txt:
+                continue
             cat = "Email Exposure"
             conf = "High" if _is_public_email_domain(domain) else "Medium"
             # corporate emails on non-public domains are still sensitive
@@ -215,19 +231,27 @@ class DataLeakEngine:
                 severity="informational", snippet=m.group(0))
 
         # E. Infrastructure exposure
-        for m in _IPV4_RE.finditer(body):
-            octets = m.group(0).split(".")
-            if len(octets) == 4 and (octets[0] in ("10", "127") or
-                                     octets[0] == "192" and octets[1] == "168" or
-                                     octets[0] == "172" and 16 <= int(octets[1]) <= 31):
+        # IP addresses, internal hostnames and server-side paths are only real
+        # disclosures when they appear in a *structured* API response (JSON).
+        # In HTML documentation and XML feeds these values are documentation
+        # examples (e.g. "10.0.0.0" in a networking guide, "k8s.dev" as a
+        # public reference) — flagging them produces false positives. Stack
+        # traces and DB errors below remain detected in any content type.
+        _is_json = "json" in ct
+        if _is_json:
+            for m in _IPV4_RE.finditer(body):
+                octets = m.group(0).split(".")
+                if len(octets) == 4 and (octets[0] in ("10", "127") or
+                                         octets[0] == "192" and octets[1] == "168" or
+                                         octets[0] == "172" and 16 <= int(octets[1]) <= 31):
+                    add("Infrastructure Exposure", m.group(0), confidence="Medium",
+                        snippet=m.group(0))
+            for m in _INTERNAL_HOST_RE.finditer(body):
                 add("Infrastructure Exposure", m.group(0), confidence="Medium",
                     snippet=m.group(0))
-        for m in _INTERNAL_HOST_RE.finditer(body):
-            add("Infrastructure Exposure", m.group(0), confidence="Medium",
-                snippet=m.group(0))
-        for m in _PATH_RE.finditer(body):
-            add("Infrastructure Exposure", m.group(1), confidence="Low",
-                severity="low", snippet=m.group(0))
+            for m in _PATH_RE.finditer(body):
+                add("Infrastructure Exposure", m.group(1), confidence="Low",
+                    severity="low", snippet=m.group(0))
         for m in _STACK_RE.finditer(body):
             add("Infrastructure Exposure", m.group(0), confidence="High",
                 snippet=m.group(0))
