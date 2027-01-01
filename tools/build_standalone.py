@@ -23,6 +23,7 @@ MODULES = [
     "fingerprint.py", "crawler.py", "dataleak.py", "xss.py",
     "sqli_cases.py", "sqli.py", "httpresp.py", "accesscontrol.py", "headers.py",
     "reporting.py", "scanner.py", "server.py", "payloads.py",
+    "notify.py",
 ]
 STATIC_FILES = ["index.html", "app.js", "styles.css"]
 

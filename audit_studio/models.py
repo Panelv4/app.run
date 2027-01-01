@@ -176,6 +176,7 @@ class ScanSummary:
     xss_cases: int = 0
     sqli_cases: int = 0
     security_findings: int = 0
+    total_findings: int = 0
     http_anomalies: int = 0
     access_observations: int = 0
 

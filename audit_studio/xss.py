@@ -417,6 +417,9 @@ class XssEngine:
                 details={
                     "parameter": param,
                     "case_id": case["id"],
+                    "case_name": case.get("name", ""),
+                    "payload": case.get("payload", ""),
+                    "raw_payload": case.get("raw_payload", ""),
                     "category": category,
                     "vector": vector,
                     "path": path_of(ep.url),
@@ -428,7 +431,8 @@ class XssEngine:
                 "warn",
             )
 
-    def _run_param(self, ep: Endpoint, param: str, cases: List[Dict[str, str]]) -> Dict[str, int]:
+    def _run_param(self, ep: Endpoint, param: str, cases: List[Dict[str, str]],
+                   allowed_vectors: Optional[set] = None) -> Dict[str, int]:
         counters = {
             "total": len(cases), "executed": 0, "blocked": 0, "skipped": 0,
             "failed": 0, "inconclusive": 0, "confirmed_observation": 0,
@@ -436,6 +440,10 @@ class XssEngine:
         sent_box = [0]
         workers = max(1, min(self.config.max_concurrency, 16))
         vectors = self._applicable_vectors(ep, param)
+        if allowed_vectors is not None:
+            vectors = [v for v in vectors if v in allowed_vectors]
+        if not vectors:
+            return counters
         primary = vectors[0]
         cap = self.config.fuzz_cases_per_vector
 
@@ -485,6 +493,58 @@ class XssEngine:
                 reflecting.append(name)
         return reflecting
 
+    def _is_write_point(self, ep: Endpoint, param: str, vector: str) -> bool:
+        """Return True if ``param`` is a write/fill point on ``ep``.
+
+        A write point is an endpoint+parameter that actually accepts user
+        input and reflects it or changes the response — a place you can
+        genuinely "fill/write" input. The injection payload library is only
+        run against confirmed write points; firing it at parameters an
+        endpoint ignores wastes requests and produces noise (the previous
+        behaviour executed millions of payloads against non-injectable
+        endpoints on documentation sites).
+
+        Detection: send a distinctive marker payload and confirm either the
+        marker is reflected in the response, or the response differs from the
+        endpoint's baseline (status/length) — i.e. the input is accepted and
+        affects the response.
+        """
+        marker = "waswrite42"
+        payload = "<waswrite>%s</waswrite>" % marker
+        if vector == "header":
+            # Probe each header target: the per-payload rotation maps the
+            # marker to a single target (via crc32), but an endpoint may
+            # reflect only one of the four targets — probing only the
+            # rotated target would falsely reject a genuine write point.
+            client = self.state.client
+            for target in _HEADER_TARGETS:
+                try:
+                    resp = client.request(ep.url, method="GET",
+                                          headers={target: payload})
+                except Exception:  # noqa: BLE001
+                    continue
+                if resp.error and resp.status == 0:
+                    continue
+                if marker in resp.body:
+                    return True
+            # Fall through to the differential check against the baseline.
+        try:
+            _lbl, resp = self._send_vector(ep, param, payload, vector)
+        except Exception:  # noqa: BLE001
+            return False
+        if resp.error and resp.status == 0:
+            return False
+        # Reflection: the input value comes back in the response.
+        if marker in resp.body:
+            return True
+        # Differential: the response changes vs the endpoint baseline, so the
+        # input is accepted and affects the response even if not reflected.
+        base = self.state.responses.get(ep.url)
+        if base is not None and not base.error:
+            if resp.status != base.status or resp.length != base.length:
+                return True
+        return False
+
     # ------------------------------------------------------------------ #
     def eligible_params(self, ep: Endpoint) -> List[str]:
         params = list(ep.params)
@@ -507,10 +567,17 @@ class XssEngine:
         Injection tests run against *all* discovered parameters on *every*
         endpoint, not just the endpoint where a parameter was first observed.
         This ensures a parameter like ``q`` found on one page is also probed on
-        other pages and API routes.
+        other pages and API routes. Custom parameter names collected by the
+        crawler (from links, forms, JavaScript and route templates) are
+        included via the shared discovered-parameter registry, so coverage is
+        not limited to a fixed name list.
         """
         seen = set()
         out = []
+        for name in self.state.discovered_params():
+            if name and name not in seen:
+                seen.add(name)
+                out.append(name)
         for ep in self.state.endpoints():
             for p in self.eligible_params(ep):
                 if p and p not in seen:
@@ -520,13 +587,20 @@ class XssEngine:
 
     @staticmethod
     def _is_testable(ep: Endpoint) -> bool:
-        """Skip static assets (CSS/JS/images) where injection is meaningless."""
-        if ep.classification == "static":
+        """Skip endpoints where injection is meaningless.
+
+        Static assets (CSS/JS/images/fonts) and configuration files
+        (robots.txt, sitemap.xml, well-known config, .env, etc.) never reflect
+        user input in a way that yields a vulnerability. Testing them with the
+        full payload matrix only wastes requests and time — a scan that spends
+        thousands of probes on ``/robots.txt`` never reaches the real pages.
+        """
+        if ep.classification in ("static", "config"):
             return False
-        ct = (ep.content_type or "").lower()
-        if any(t in ct for t in ("css", "javascript", "image", "font", "octet-stream")):
-            if ep.classification == "static":
-                return False
+        ct = (ep.content_type or "").lower().split(";")[0].strip()
+        if ct and any(t in ct for t in ("css", "javascript", "image", "font",
+                                         "octet-stream", "woff", "svg", "map")):
+            return False
         return True
 
     def scan(self) -> Dict[str, Any]:
@@ -551,33 +625,77 @@ class XssEngine:
         totals = {"total": 0, "executed": 0, "blocked": 0, "skipped": 0,
                   "failed": 0, "inconclusive": 0, "confirmed_observation": 0,
                   "params": 0}
+        # Prioritize endpoints that declare their own parameters (forms, query
+        # strings, JS route params): these are the most likely injection targets
+        # and are tested first so a cut-short scan still finds real
+        # vulnerabilities. Endpoints without own params are tested afterwards.
+        own_param_eps: List[Endpoint] = []
+        no_param_eps: List[Endpoint] = []
         for ep in self.state.endpoints():
+            if self._is_testable(ep) and self.eligible_params(ep):
+                own_param_eps.append(ep)
+            elif self._is_testable(ep):
+                no_param_eps.append(ep)
+
+        for ep in own_param_eps + no_param_eps:
             if self.state.is_cancelled():
                 break
-            if not self._is_testable(ep):
-                continue
-            # endpoints with their own params are tested; endpoints without
-            # observed params still get the global parameter set probed against
-            # them so injection coverage is not limited to the source URL.
             own = self.eligible_params(ep)
             if own:
-                params = own
-            elif global_params:
-                params = global_params
+                # Candidates are the endpoint's own parameters.
+                candidates = own
+                preconfirmed: set = set()
             else:
-                # Nothing discovered anywhere: probe common parameter names
-                # to find which reflect, then run the full library only on
-                # those. A small prioritized subset is tested as a safety
-                # net if the probe finds nothing (never 0 cases).
+                # No own params: probe common parameter names for reflections
+                # (catches reflection-only params like 'q' that crawling never
+                # surfaced), then add global params as a backup. The probe must
+                # run even when global_params is non-empty — skipping it let
+                # reflection-only params slip through. The global-param count is
+                # bounded by max_global_params_per_endpoint to keep large-site
+                # scans practical.
                 reflected = self._probe_reflecting_params(ep)
-                if reflected:
-                    params = reflected
-                else:
-                    params = list(COMMON_PARAMS)[:20]
-            if not params:
+                preconfirmed = set(reflected)
+                extras = [p for p in global_params if p not in preconfirmed]
+                cap = self.config.max_global_params_per_endpoint
+                if cap and len(extras) > cap:
+                    extras = extras[:cap]
+                candidates = list(reflected) + extras
+                if not candidates:
+                    candidates = list(COMMON_PARAMS)[:20]
+            if not candidates:
                 continue
-            for param in params:
-                c = self._run_param(ep, param, cases)
+
+            # ---- Phase 1: write-point discovery (per vector) ----
+            # A write point is an endpoint+param+vector that accepts input
+            # and reflects/changes the response. Each injection vector is
+            # confirmed independently — an endpoint may ignore query params
+            # yet reflect a header, so a single primary-vector check is not
+            # enough. The full payload library is never fired at a
+            # non-write-point vector. Reflected params are pre-confirmed on
+            # the primary vector by the probe; other vectors are checked.
+            # ---- Phase 2: injection on confirmed write-point vectors ----
+            confirmed: Dict[str, set] = {}
+            for param in candidates:
+                vecs = set(self._applicable_vectors(ep, param))
+                if not self.config.write_point_filter:
+                    confirmed[param] = vecs
+                    continue
+                confirmed_vecs: set = set()
+                for vec in vecs:
+                    if param in preconfirmed and vec == self._applicable_vectors(ep, param)[0]:
+                        # Reflection probe already confirmed the primary vector.
+                        confirmed_vecs.add(vec)
+                        continue
+                    if self._is_write_point(ep, param, vec):
+                        confirmed_vecs.add(vec)
+                if confirmed_vecs:
+                    confirmed[param] = confirmed_vecs
+            if not confirmed:
+                self.state.log_activity(
+                    f"no write points on {ep.path}; skipping injection", "info")
+                continue
+            for param, allowed_vecs in confirmed.items():
+                c = self._run_param(ep, param, cases, allowed_vectors=allowed_vecs)
                 totals["params"] += 1
                 for k in ("total", "executed", "blocked", "skipped", "failed",
                           "inconclusive", "confirmed_observation"):

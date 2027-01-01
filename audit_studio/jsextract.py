@@ -87,3 +87,106 @@ def extract_js_routes(js_text: str) -> List[str]:
 def extract_inline_refs(js_text: str) -> List[str]:
     """Alias kept for clarity in the crawler: same as :func:`extract_js_routes`."""
     return extract_js_routes(js_text)
+
+
+# --------------------------------------------------------------------------- #
+# Parameter-name extraction
+# --------------------------------------------------------------------------- #
+# JavaScript frequently reveals parameter names that never appear in HTML
+# markup: client-side routers, URLSearchParams, framework request objects and
+# route templates all reference the names the server expects. These patterns
+# capture those names so injection testing can exercise custom parameters
+# collected purely from static analysis (JavaScript is never executed).
+
+# getQueryVariable("x"), getQueryParam("x"), getParam("x"), getUrlParam("x")
+_JS_GETTER_RE = re.compile(
+    r"\b(?:getQueryVariable|getQueryParam|getUrlParam|getParam|"
+    r"getSearchParam|getURLParam)\s*\(\s*[\"'`]([A-Za-z_][A-Za-z0-9_]*)[\"'`]",
+    re.IGNORECASE,
+)
+
+# .get("x") — URLSearchParams.get / query.get / params.get / form.get
+_JS_DOT_GET_RE = re.compile(
+    r"\.(?:get|param|search)\s*\(\s*[\"'`]([A-Za-z_][A-Za-z0-9_]*)[\"'`]",
+    re.IGNORECASE,
+)
+
+# req.query.x / req.body.x / req.params.x  (Express / Connect style)
+_JS_REQ_DOT_RE = re.compile(
+    r"\breq(?:uest)?\.(?:query|body|params|body)\.([A-Za-z_][A-Za-z0-9_]*)",
+    re.IGNORECASE,
+)
+
+# req.query['x'] / req.params["x"] / req.body['x']
+_JS_REQ_INDEX_RE = re.compile(
+    r"\breq(?:uest)?\.(?:query|body|params)\s*\[\s*[\"'`]"
+    r"([A-Za-z_][A-Za-z0-9_]*)[\"'`]",
+    re.IGNORECASE,
+)
+
+# framework params: $routeParams.x, $stateParams.x, routeParams.x, route.params.x
+_JS_FRAMEWORK_RE = re.compile(
+    r"(?:\$?routeParams|\$?stateParams|route\.params|params)\."
+    r"([A-Za-z_][A-Za-z0-9_]*)",
+    re.IGNORECASE,
+)
+
+# template-literal interpolation inside route strings: /api/${id} -> id
+_JS_TEMPLATE_VAR_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
+
+# query strings embedded in JS string literals: "?id=" or "/x?id=" or 'q='
+_JS_QUERY_IN_STRING_RE = re.compile(
+    r"[\"'`](?:[^\"'`]*?)[?&]([A-Za-z_][A-Za-z0-9_]*)\s*=",
+    re.IGNORECASE,
+)
+
+# Names that are almost certainly JS locals/callbacks/keywords rather than
+# request parameters; excluding them keeps the candidate set clean and FP-free.
+_JS_NOISE = {
+    "e", "ev", "evt", "t", "el", "elem", "self", "ctx", "i", "j", "k",
+    "cb", "fn", "func", "callback", "resolve", "reject", "data", "res",
+    "req", "request", "response", "err", "error", "options", "opts", "args",
+    "arg", "obj", "o", "x", "y", "z", "v", "val", "value", "key", "keys",
+    # JS keywords / literals frequently matched inside minified library code
+    "null", "undefined", "true", "false", "this", "that", "new", "function",
+    "return", "typeof", "instanceof", "length", "constructor", "prototype",
+    "undefined", "window", "document", "console", "global", "module",
+}
+
+
+def extract_js_params(js_text: str) -> List[str]:
+    """Return de-duplicated parameter names referenced in JavaScript source.
+
+    Captures names from common client-side patterns (URLSearchParams getters,
+    framework request/params accessors, route templates and query strings
+    embedded in string literals). JavaScript is never executed — this is
+    static analysis only. Names that look like JS locals/callbacks/keywords
+    and single-character minified-library names are filtered out to keep the
+    candidate set precise (real single-letter params like ``q`` are still
+    covered by the reflection probe on the target endpoint).
+    """
+    if not js_text:
+        return []
+    patterns = (
+        _JS_GETTER_RE,
+        _JS_DOT_GET_RE,
+        _JS_REQ_DOT_RE,
+        _JS_REQ_INDEX_RE,
+        _JS_FRAMEWORK_RE,
+        _JS_TEMPLATE_VAR_RE,
+        _JS_QUERY_IN_STRING_RE,
+    )
+    found: List[str] = []
+    seen = set()
+    for pattern in patterns:
+        for m in pattern.finditer(js_text):
+            name = m.group(1)
+            # Single-character names are minified-library noise (e.g. 'a',
+            # 'c', 'l' from jQuery/Bootstrap); real single-letter params are
+            # recovered by the reflection probe, so drop them here.
+            if not name or len(name) < 2 or name in _JS_NOISE:
+                continue
+            if name not in seen:
+                seen.add(name)
+                found.append(name)
+    return found

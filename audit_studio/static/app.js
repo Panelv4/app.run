@@ -4,6 +4,10 @@ let currentView = "overview";
 let pollTimer = null;
 let pagination = {};
 
+// Live vulnerability notifications: tracks the finding index already shown so
+// only *new* findings raise a toast. Reset when a new scan replaces state.
+let lastFindingIndex = 0;
+
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({
   "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
@@ -33,6 +37,54 @@ async function download(path, filename) {
   const a = document.createElement("a");
   a.href = url; a.download = filename; a.click();
   URL.revokeObjectURL(url);
+}
+
+/* ---------- Live vulnerability notifications ---------- */
+function showToast(f) {
+  const stack = $("notifyStack");
+  if (!stack) return;
+  const d = f.details || {};
+  const where = f.endpoint_url + (d.parameter ? "  ·  parameter: " + d.parameter : "")
+    + (d.vector ? "  ·  vector: " + d.vector : "");
+  const payload = d.payload
+    ? `<div class="ntoast-payload"><b>Payload:</b> ${esc(d.payload)}</div>`
+    : (d.indicator
+        ? `<div class="ntoast-payload"><b>Indicator:</b> ${esc(d.indicator)}</div>`
+        : (f.evidence
+            ? `<div class="ntoast-payload"><b>Evidence:</b> ${esc(f.evidence)}</div>` : ""));
+  const toast = document.createElement("div");
+  toast.className = "notify-toast " + (f.severity || "high");
+  toast.innerHTML = `
+    <div class="ntoast-head">
+      <span class="ntoast-badge">${esc(f.severity || "high")}</span>
+      <span class="ntoast-cat">${esc(f.category)}</span>
+    </div>
+    <div class="ntoast-where">${esc(where)}</div>
+    ${payload}`;
+  toast.title = "Click to view full finding detail";
+  toast.addEventListener("click", () => showDetail(f));
+  stack.appendChild(toast);
+  // auto-dismiss after 12s
+  setTimeout(() => {
+    toast.classList.add("hide");
+    setTimeout(() => toast.remove(), 300);
+  }, 12000);
+  // keep at most 5 toasts visible
+  while (stack.children.length > 5) stack.removeChild(stack.firstChild);
+}
+
+async function pollNotifications() {
+  try {
+    const data = await api(`/api/notifications?since=${lastFindingIndex}`);
+    // A new scan replaces the finding list with a fresh state; if the total
+    // dropped below our index, reset so we don't miss the new scan's findings.
+    if (data.total < lastFindingIndex) {
+      lastFindingIndex = 0;
+      return pollNotifications();
+    }
+    for (const f of data.items) showToast(f);
+    lastFindingIndex += data.new;
+  } catch (e) { /* notification polling is best-effort */ }
 }
 
 const VIEW_TITLES = {
@@ -348,6 +400,7 @@ async function refreshStatus() {
     $("stopBtn").disabled = false;
     if (currentView === "overview" || currentView === "activity") render();
   }
+  pollNotifications();
 }
 
 function startPolling() {
@@ -356,6 +409,14 @@ function startPolling() {
 }
 
 (async function init() {
+  // seed the notification index from the current total so pre-existing
+  // findings (from a prior/ongoing scan) don't all raise toasts on load
+  try {
+    const ov = await api("/api/overview");
+    if (ov.summary && typeof ov.summary.total_findings === "number") {
+      lastFindingIndex = ov.summary.total_findings;
+    }
+  } catch (e) { /* best-effort */ }
   await refreshStatus();
   render();
   setInterval(refreshStatus, 3000);
