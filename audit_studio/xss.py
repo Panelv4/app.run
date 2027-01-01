@@ -594,14 +594,50 @@ class XssEngine:
         user input in a way that yields a vulnerability. Testing them with the
         full payload matrix only wastes requests and time — a scan that spends
         thousands of probes on ``/robots.txt`` never reaches the real pages.
+
+        Dead/error endpoints (404, 410) are also skipped: a 404
+        page is a generic error response, not a real application
+        surface. Even if the server reflects input there, it is not a
+        genuine injection target.
         """
         if ep.classification in ("static", "config"):
+            return False
+        # Skip dead/error endpoints: 404 Not Found, 410 Gone, etc.
+        # A 404 page is a generic error response, not a real application
+        # surface. Even if the server reflects input there, it is not a
+        # genuine injection target — firing payloads at 404 pages
+        # wastes the budget and produces noise.
+        if ep.status is not None and ep.status in (404, 410):
+            return False
+        # Skip unfetched endpoints (status None): these are route templates
+        # discovered in JavaScript but never actually fetched. There is no
+        # baseline response to compare against, so injection testing them is
+        # meaningless — the write-point differential check would compare
+        # against a non-existent baseline.
+        if ep.status is None:
             return False
         ct = (ep.content_type or "").lower().split(";")[0].strip()
         if ct and any(t in ct for t in ("css", "javascript", "image", "font",
                                          "octet-stream", "woff", "svg", "map")):
             return False
         return True
+
+    @staticmethod
+    def _is_static_or_config(ep: Endpoint) -> bool:
+        """True if the endpoint is a static asset or config file.
+
+        Unlike :meth:`_is_testable`, this does NOT check the HTTP status —
+        it is used by the baseline-fetch step to decide which endpoints are
+        worth fetching a response for. Discovered-but-unfetched endpoints
+        (status=None) are still fetched so their real status can be recorded.
+        """
+        if ep.classification in ("static", "config"):
+            return True
+        ct = (ep.content_type or "").lower().split(";")[0].strip()
+        if ct and any(t in ct for t in ("css", "javascript", "image", "font",
+                                         "octet-stream", "woff", "svg", "map")):
+            return True
+        return False
 
     def scan(self) -> Dict[str, Any]:
         self.state.set_phase("injection")

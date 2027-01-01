@@ -234,7 +234,7 @@ class DeepEndpointDiscovery:
                     method=record.method,
                     params=fparams,
                     source="html_form",
-                    status=resp.status,
+                    status=None,
                     content_type=ct,
                     response_size=size,
                     depth=depth,
@@ -257,7 +257,7 @@ class DeepEndpointDiscovery:
                             self.state.add_discovered_param(rp)
                         self._add_endpoint(
                             rurl, source="inline_javascript", depth=depth,
-                            status=resp.status, content_type=ct,
+                            status=None, content_type=ct,
                             params=query_params_from_url(rurl),
                         )
                         self._enqueue(rurl, depth + 1, "inline_javascript")
@@ -273,7 +273,7 @@ class DeepEndpointDiscovery:
                         self.state.add_discovered_param(name)
                     self._add_endpoint(
                         murl, source="meta_refresh", depth=depth,
-                        status=resp.status, content_type=ct, params=mparams,
+                        status=None, content_type=ct, params=mparams,
                     )
                     self._enqueue(murl, depth + 1, "meta_refresh")
 
@@ -288,7 +288,7 @@ class DeepEndpointDiscovery:
                 self._add_endpoint(
                     lurl, source="html_link", depth=depth,
                     params=link_params,
-                    status=resp.status, content_type=ct, response_size=size,
+                    status=None, content_type=ct, response_size=size,
                     classification=classify(path_of(lurl)),
                 )
                 if lurl not in self._visited:
@@ -337,9 +337,13 @@ class DeepEndpointDiscovery:
                 rparams = query_params_from_url(rurl)
                 for name in rparams:
                     self.state.add_discovered_param(name)
+                # Route templates discovered in JS are unfetched — leave
+                # status as None so the injection engines skip them (no baseline
+                # response exists to compare against). They are still enqueued
+                # for crawling; once fetched, their real status is recorded.
                 self._add_endpoint(
                     rurl, source="javascript_file", depth=depth,
-                    status=resp.status, content_type=resp.content_type,
+                    status=None, content_type=resp.content_type,
                     classification=classify(path_of(rurl), resp.content_type),
                     params=rparams,
                 )
@@ -365,8 +369,11 @@ class DeepEndpointDiscovery:
         for loc in parse_sitemap(resp.body):
             lurl = absolute(loc, base_origin)
             if lurl and self.config.is_in_scope(lurl):
+                # Sitemap URLs are listed, not fetched — leave status=None so
+                # they are treated as unfetched (skipped by injection until
+                # the crawler actually visits them).
                 self._add_endpoint(lurl, source="sitemap", depth=0,
-                                   status=resp.status, content_type=resp.content_type,
+                                   status=None, content_type=resp.content_type,
                                    classification=classify(path_of(lurl)))
                 self._enqueue(lurl, 1, "sitemap")
 
@@ -385,7 +392,10 @@ class DeepEndpointDiscovery:
             if dis and dis != "/":
                 cand = base_origin + dis
                 if self.config.is_in_scope(cand):
+                    # Robots disallow paths are listed, not fetched — leave
+                    # status=None so they are skipped until crawled.
                     self._add_endpoint(cand, source="robots_txt", depth=0,
+                                       status=None,
                                        classification=classify(path_of(dis)))
 
     # ------------------------------------------------------------------ #

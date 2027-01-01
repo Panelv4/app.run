@@ -416,8 +416,27 @@ class SqliEngine:
         (robots.txt, sitemap.xml, well-known config, .env, etc.) never process
         user input into a SQL context. Testing them only wastes requests and
         time, preventing the scan from reaching real pages.
+
+        Dead/error endpoints (404, 410) are also skipped: a 404
+        page is a generic error response, not a real application
+        surface. Even if the server processes input there, it is
+        not a genuine injection target.
         """
         if ep.classification in ("static", "config"):
+            return False
+        # Skip dead/error endpoints: 404 Not Found, 410 Gone, etc.
+        # A 404 page is a generic error response, not a real application
+        # surface. Even if the server reflects input there, it is not a
+        # genuine injection target — firing payloads at 404 pages
+        # wastes the budget and produces noise.
+        if ep.status is not None and ep.status in (404, 410):
+            return False
+        # Skip unfetched endpoints (status None): these are route templates
+        # discovered in JavaScript but never actually fetched. There is no
+        # baseline response to compare against, so injection testing them is
+        # meaningless — the write-point differential check would compare
+        # against a non-existent baseline.
+        if ep.status is None:
             return False
         ct = (ep.content_type or "").lower().split(";")[0].strip()
         if ct and any(t in ct for t in ("css", "javascript", "image", "font",
