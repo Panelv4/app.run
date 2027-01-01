@@ -318,7 +318,8 @@ class XssEngine:
             vector=vector, evidence=evidence, notes=notes,
         )
 
-    def _process_case(self, ep, param, case, vector, counters, sent_box) -> None:
+    def _process_case(self, ep, param, case, vector, counters, sent_box,
+                      budget=None) -> None:
         if self.state.is_cancelled():
             with self._counter_lock:
                 counters["skipped"] += 1
@@ -326,13 +327,19 @@ class XssEngine:
                                          vector=vector, notes="scan cancelled"))
             return
         cap = self.config.max_test_requests_per_endpoint
+        total_cap = self.config.max_total_test_requests
         # reserve a slot under the lock so the cap is respected across threads
         with self._counter_lock:
             if cap and sent_box[0] >= cap:
                 counters["skipped"] += 1
                 slot_granted = False
+            elif total_cap > 0 and budget is not None and budget[0] >= total_cap:
+                counters["skipped"] += 1
+                slot_granted = False
             else:
                 sent_box[0] += 1
+                if budget is not None:
+                    budget[0] += 1
                 slot_granted = True
         if not slot_granted:
             return
@@ -432,7 +439,8 @@ class XssEngine:
             )
 
     def _run_param(self, ep: Endpoint, param: str, cases: List[Dict[str, str]],
-                   allowed_vectors: Optional[set] = None) -> Dict[str, int]:
+                   allowed_vectors: Optional[set] = None,
+                   budget: Optional[list] = None) -> Dict[str, int]:
         counters = {
             "total": len(cases), "executed": 0, "blocked": 0, "skipped": 0,
             "failed": 0, "inconclusive": 0, "confirmed_observation": 0,
@@ -449,7 +457,7 @@ class XssEngine:
 
         def _dispatch(vec: str, subset: List[Dict[str, str]]) -> None:
             with ThreadPoolExecutor(max_workers=workers) as pool:
-                futures = [pool.submit(self._process_case, ep, param, case, vec, counters, sent_box)
+                futures = [pool.submit(self._process_case, ep, param, case, vec, counters, sent_box, budget)
                            for case in subset]
                 for fut in futures:
                     try:
@@ -605,6 +613,21 @@ class XssEngine:
                     out.append(p)
         return out
 
+    def _capped_cases(self, cases: List[Dict[str, str]]) -> List[Dict[str, str]]:
+        """Cap the case list per endpoint+param to prevent repetition.
+
+        Without a cap, the full 20,000+ payload library runs against every
+        endpoint×param×vector combination, producing hundreds of thousands of
+        repeated requests on the same endpoint. The cap keeps coverage high
+        (all four categories are interleaved via _select_cases) while
+        eliminating redundant probes.
+        """
+        cap = self.config.max_cases_per_endpoint_param
+        if cap <= 0 or len(cases) <= cap:
+            return cases
+        # Interleave categories so the capped set still covers all types
+        return cases[:cap]
+
     @staticmethod
     def _is_testable(ep: Endpoint) -> bool:
         """Skip endpoints where injection is meaningless.
@@ -669,6 +692,15 @@ class XssEngine:
         library_size = injection_case_count()
         per_param = self.config.xss_cases_per_param or library_size
         cases = _select_cases(per_param)
+        # Apply the per-endpoint-param case cap to eliminate repetition.
+        # This is the key anti-repetition control: without it, the full
+        # 20,000+ library runs against every endpoint×param×vector combo,
+        # producing hundreds of thousands of redundant requests on the same
+        # endpoint.
+        cases = self._capped_cases(cases)
+        self.state.log_activity(
+            f"Injection payload library: {len(cases)} cases per endpoint-param "
+            f"(cap={self.config.max_cases_per_endpoint_param})", "info")
 
         # Test every discovered parameter against every eligible endpoint.
         global_params = self._global_params()
@@ -681,6 +713,12 @@ class XssEngine:
         totals = {"total": 0, "executed": 0, "blocked": 0, "skipped": 0,
                   "failed": 0, "inconclusive": 0, "confirmed_observation": 0,
                   "params": 0}
+        # Global request budget: track total injection test requests sent across
+        # the entire scan. When the cap is hit, remaining endpoints are skipped
+        # so the scan doesn't exhaust time/requests on repetitive testing.
+        total_budget = self.config.max_total_test_requests
+        _requests_sent = [0]
+
         # Prioritize endpoints that declare their own parameters (forms, query
         # strings, JS route params): these are the most likely injection targets
         # and are tested first so a cut-short scan still finds real
@@ -695,6 +733,11 @@ class XssEngine:
 
         for ep in own_param_eps + no_param_eps:
             if self.state.is_cancelled():
+                break
+            if total_budget > 0 and _requests_sent[0] >= total_budget:
+                self.state.log_activity(
+                    f"global request budget exhausted ({_requests_sent[0]}/{total_budget}); "
+                    f"skipping remaining endpoints", "info")
                 break
             skip_query_wp = False
             own = self.eligible_params(ep)
@@ -714,18 +757,24 @@ class XssEngine:
                 preconfirmed = set(reflected)
                 # When the query-vector probe found no reflection, the endpoint
                 # is very unlikely to be a query write-point for cross-endpoint
-                # params. We still keep global params as candidates so the
-                # header vector can be write-point-probed (headers are not
-                # tested by the query probe), but skip the expensive query
-                # write-point check for each global param.
+                # params. We still keep a small set of global params as
+                # candidates so the header vector can be write-point-probed
+                # (headers are not tested by the query probe), but skip the
+                # expensive query write-point check for each global param.
                 skip_query_wp = not reflected
+                # Only add a small subset of global params to no-param endpoints
+                # to prevent the same param being tested against every endpoint
+                # with the full payload library — that repetition is the
+                # dominant cost on sites with many pages.
                 extras = [p for p in global_params if p not in preconfirmed]
                 cap = self.config.max_global_params_per_endpoint
                 if cap and len(extras) > cap:
                     extras = extras[:cap]
                 candidates = list(reflected) + extras
                 if not candidates:
-                    candidates = list(COMMON_PARAMS)[:20]
+                    # No reflections and no global params to add: only test
+                    # a minimal set of the most common params as a last resort.
+                    candidates = list(COMMON_PARAMS)[:5]
             if not candidates:
                 continue
 
@@ -766,7 +815,8 @@ class XssEngine:
                     f"no write points on {ep.path}; skipping injection", "info")
                 continue
             for param, allowed_vecs in confirmed.items():
-                c = self._run_param(ep, param, cases, allowed_vectors=allowed_vecs)
+                c = self._run_param(ep, param, cases, allowed_vectors=allowed_vecs,
+                                    budget=_requests_sent)
                 totals["params"] += 1
                 for k in ("total", "executed", "blocked", "skipped", "failed",
                           "inconclusive", "confirmed_observation"):

@@ -7,6 +7,7 @@ files. JavaScript is never executed.
 """
 from __future__ import annotations
 
+import re
 import threading
 from collections import deque
 from typing import Dict, List, Optional, Set
@@ -53,7 +54,7 @@ _CLASSIFY_KEYWORDS = {
     "api": ("api", "rest", "graphql", "json", "v1", "v2"),
     "admin": ("admin", "manage", "dashboard", "console"),
     "auth": ("login", "auth", "session", "token", "oauth", "register", "signup"),
-    "user": ("user", "account", "profile", "me", "member"),
+    "user": ("user", "account", "profile", "member"),
     "static": (".css", ".js", ".png", ".jpg", ".svg", ".ico", ".woff", ".map"),
 }
 
@@ -69,13 +70,21 @@ def classify(path: str, content_type: str = "") -> str:
     # Discovery / config files are never injection targets.
     if p in _CONFIG_PATHS:
         return "config"
+    # Check static extensions FIRST — a CSS file like /css/meanmenu.css must
+    # never be classified as "user" because "me" appears as a substring.
+    if p.endswith((".css", ".js", ".png", ".jpg", ".jpeg", ".svg", ".ico",
+                   ".woff", ".woff2", ".ttf", ".eot", ".map", ".gif", ".webp",
+                   ".mp4", ".xlsx", ".pdf")):
+        return "static"
+    # Use word-boundary matching for keywords so "me" in "fontawesome" or
+    # "me" in "homework" doesn't trigger a false "user" classification.
+    # Split the path into segments and match keywords as whole words.
+    segments = re.split(r"[/_\-.]", p)
     for kind, keywords in _CLASSIFY_KEYWORDS.items():
-        if any(kw in p for kw in keywords):
+        if any(kw in segments for kw in keywords):
             return kind
     if "json" in ct or "javascript" in ct or "xml" in ct:
         return "api"
-    if p.endswith((".css", ".js", ".png", ".jpg", ".svg", ".ico", ".woff", ".map")):
-        return "static"
     if p in ("/robots.txt", "/sitemap.xml", "/sitemap_index.xml"):
         return "config"
     return "page"

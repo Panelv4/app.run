@@ -48,6 +48,16 @@ class ScanConfig:
     xss_cases_per_param: int = 0
     # 0 = use the full SQLi payload library
     sqli_cases_per_param: int = 0
+    # Hard cap on injection cases per endpoint+param combo. 0 = unlimited.
+    # Prevents the full 20,000+ payload library from being fired at every
+    # endpoint×param×vector combination, which causes massive repetition on
+    # sites with many endpoints. A bounded default keeps coverage high while
+    # eliminating redundant probes on the same endpoint.
+    max_cases_per_endpoint_param: int = 300
+    # Global cap on total injection test requests across the entire scan.
+    # 0 = unlimited. Prevents the scan from sending an unbounded number of
+    # requests when many endpoints × params × vectors are tested.
+    max_total_test_requests: int = 5000
     rate_limit_pause: float = 3.0   # pause when 429 observed (seconds)
     # 0 = unlimited (honors the full per-parameter case library); >0 caps requests
     max_test_requests_per_endpoint: int = 0
