@@ -88,8 +88,8 @@ def main(argv=None) -> int:
         )
         return run_cli(args.target, config, args.out)
 
-    print(f"{__product__} {__version__}")
-    print("Launching local dashboard. Open the printed URL in your browser.")
+    print(f"{__product__} {__version__}", flush=True)
+    print("Launching local dashboard. Open the printed URL in your browser.", flush=True)
     run_server(args.host, args.port)
     return 0
 

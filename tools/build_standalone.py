@@ -48,39 +48,52 @@ Requires only Python 3.9+ (standard library). No dependencies.
 BOOTSTRAP = r'''
 
 # ============================= STANDALONE BOOTSTRAP =============================
-import os as _os, sys as _sys, tempfile as _tempfile
+import os as _os, sys as _sys, tempfile as _tempfile, traceback as _tb
 
-_EMBEDDED_MODULES = MODULES_PLACEHOLDER
-_EMBEDDED_STATIC = STATIC_PLACEHOLDER
-_EMBEDDED_LAUNCHER = LAUNCHER_PLACEHOLDER
+def _bootstrap_err(msg):
+    sys.stderr.write("WEB AUDIT STUDIO ERROR: %s\n" % msg)
+    sys.stderr.flush()
 
-
-def _materialize():
-    base = _tempfile.mkdtemp(prefix="was_standalone_")
-    pkg_dir = _os.path.join(base, "audit_studio")
-    static_dir = _os.path.join(pkg_dir, "static")
-    _os.makedirs(static_dir, exist_ok=True)
-    for name, src in _EMBEDDED_MODULES.items():
-        path = _os.path.join(pkg_dir, name)
-        _os.makedirs(_os.path.dirname(path), exist_ok=True)
-        with open(path, "w", encoding="utf-8") as fh:
-            fh.write(src)
-    for name, content in _EMBEDDED_STATIC.items():
-        with open(_os.path.join(static_dir, name), "w", encoding="utf-8") as fh:
-            fh.write(content)
-    with open(_os.path.join(base, "web_audit_studio.py"), "w", encoding="utf-8") as fh:
-        fh.write(_EMBEDDED_LAUNCHER)
-    _os.environ["WAS_STATIC_DIR"] = static_dir
-    _sys.path.insert(0, base)
-    return base
+try:
+    _EMBEDDED_MODULES = MODULES_PLACEHOLDER
+    _EMBEDDED_STATIC = STATIC_PLACEHOLDER
+    _EMBEDDED_LAUNCHER = LAUNCHER_PLACEHOLDER
 
 
-_materialize()
+    def _materialize():
+        base = _tempfile.mkdtemp(prefix="was_standalone_")
+        pkg_dir = _os.path.join(base, "audit_studio")
+        static_dir = _os.path.join(pkg_dir, "static")
+        _os.makedirs(static_dir, exist_ok=True)
+        for name, src in _EMBEDDED_MODULES.items():
+            path = _os.path.join(pkg_dir, name)
+            _os.makedirs(_os.path.dirname(path), exist_ok=True)
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(src)
+        for name, content in _EMBEDDED_STATIC.items():
+            with open(_os.path.join(static_dir, name), "w", encoding="utf-8") as fh:
+                fh.write(content)
+        with open(_os.path.join(base, "web_audit_studio.py"), "w", encoding="utf-8") as fh:
+            fh.write(_EMBEDDED_LAUNCHER)
+        _os.environ["WAS_STATIC_DIR"] = static_dir
+        _sys.path.insert(0, base)
+        return base
 
-from web_audit_studio import main as _was_main  # noqa: E402
 
-if __name__ == "__main__":
-    raise SystemExit(_was_main())
+    _sys.stderr.write("Web Audit Studio 2.0.0 — starting...\n")
+    _sys.stderr.flush()
+    _materialize()
+    _sys.stderr.write("Materialized modules. Launching dashboard...\n")
+    _sys.stderr.flush()
+
+    from web_audit_studio import main as _was_main  # noqa: E402
+
+    if __name__ == "__main__":
+        raise SystemExit(_was_main())
+except Exception:
+    _sys.stderr.write("WEB AUDIT STUDIO ERROR: Failed to start. Traceback:\n" + _tb.format_exc())
+    _sys.stderr.flush()
+    raise
 '''
 
 

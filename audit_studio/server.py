@@ -356,8 +356,8 @@ def create_server(host: str = "127.0.0.1", port: int = 8765) -> ThreadingHTTPSer
 
 def run_server(host: str = "127.0.0.1", port: int = 8765) -> None:
     server = create_server(host, port)
-    print(f"{__product__} {__version__} running at http://{host}:{port}")
-    print("Local UI only — bind to 127.0.0.1. Do not expose to untrusted networks.")
+    print(f"{__product__} {__version__} running at http://{host}:{port}", flush=True)
+    print("Local UI only — bind to 127.0.0.1. Do not expose to untrusted networks.", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
