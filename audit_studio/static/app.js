@@ -1,4 +1,4 @@
-/* Web Audit Studio — dashboard SPA */
+/* Web Audit Studio - dashboard SPA */
 const API = "";
 let currentView = "overview";
 let pollTimer = null;
@@ -44,8 +44,8 @@ function showToast(f) {
   const stack = $("notifyStack");
   if (!stack) return;
   const d = f.details || {};
-  const where = f.endpoint_url + (d.parameter ? "  ·  parameter: " + d.parameter : "")
-    + (d.vector ? "  ·  vector: " + d.vector : "");
+  const where = f.endpoint_url + (d.parameter ? "  |  parameter: " + d.parameter : "")
+    + (d.vector ? "  |  vector: " + d.vector : "");
   const payload = d.payload
     ? `<div class="ntoast-payload"><b>Payload:</b> ${esc(d.payload)}</div>`
     : (d.indicator
@@ -157,7 +157,7 @@ function tableView(config) {
     const pages = Math.max(1, Math.ceil(data.total / (config.pageSize || 25)));
     $("content").innerHTML = `
       <div class="toolbar">
-        <input type="text" placeholder="Search…" value="${esc(p.search)}" oninput="updateSearch('${config.key}', this.value)">
+        <input type="text" placeholder="Search..." value="${esc(p.search)}" oninput="updateSearch('${config.key}', this.value)">
         ${config.severityFilter ? `<select onchange="updateSel('${config.key}','severity',this.value)">
           <option value="">All severity</option>${["critical","high","medium","low","informational"].map(o=>`<option ${p.severity===o?"selected":""}>${o}</option>`).join("")}</select>` : ""}
         ${config.statusFilter ? `<select onchange="updateSel('${config.key}','status',this.value)">
@@ -263,19 +263,19 @@ const VIEWS = {
             ${f.has_flow ? '<span class="sev-tag high">controlled variable flows to sink</span>' : '<span class="sev-tag low">source and sink present</span>'}
           </div>
           <div class="domxss-grid">
-            <div><b>Source lines:</b> ${f.source_lines.join(", ") || "—"}</div>
-            <div><b>Sink lines:</b> ${f.sink_lines.join(", ") || "—"}</div>
-            <div><b>Controlled vars:</b> ${f.controlled_variables.length ? f.controlled_variables.join(", ") : "—"}</div>
+            <div><b>Source lines:</b> ${f.source_lines.join(", ") || "-"}</div>
+            <div><b>Sink lines:</b> ${f.sink_lines.join(", ") || "-"}</div>
+            <div><b>Controlled vars:</b> ${f.controlled_variables.length ? f.controlled_variables.join(", ") : "-"}</div>
           </div>
         </div>`).join("");
       return `<div class="panel">
         <h3>${esc(path)} ${badge}</h3>
-        <div style="margin-bottom:10px;color:var(--muted)">${findings.length} script(s) with source→sink indicators</div>
+        <div style="margin-bottom:10px;color:var(--muted)">${findings.length} script(s) with source->sink indicators</div>
         ${scripts}
       </div>`;
     }).join("");
     $(\"content\").innerHTML = `
-      <div class="panel"><p style="color:var(--muted)">DOM XSS analysis scans inline JavaScript for <b>sources</b> (location.href, document.URL, window.name) and <b>sinks</b> (innerHTML, eval, document.write). When a controlled variable flows from a source to a sink, the page is flagged for manual review. JavaScript is never executed — this is static analysis only.</p></div>
+      <div class="panel"><p style="color:var(--muted)">DOM XSS analysis scans inline JavaScript for <b>sources</b> (location.href, document.URL, window.name) and <b>sinks</b> (innerHTML, eval, document.write). When a controlled variable flows from a source to a sink, the page is flagged for manual review. JavaScript is never executed - this is static analysis only.</p></div>
       ${cards}`;
   },
   sqli: tableView({
