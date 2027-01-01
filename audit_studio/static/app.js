@@ -4,12 +4,22 @@ let currentView = "overview";
 let pollTimer = null;
 let pagination = {};
 
+// Global error handler: show any JS error on the page so it's never silent.
+window.addEventListener("error", (e) => {
+  const c = document.getElementById("content");
+  if (c) {
+    c.innerHTML = '<div class="panel"><span style="color:var(--critical)">JavaScript Error: ' +
+      (e.message || "unknown") + ' at ' + (e.filename || "") + ":" + (e.lineno || "?") +
+      '</span></div>';
+  }
+});
+
 // Live vulnerability notifications: tracks the finding index already shown so
 // only *new* findings raise a toast. Reset when a new scan replaces state.
 let lastFindingIndex = 0;
 
 const $ = (id) => document.getElementById(id);
-const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({
+const esc = (s) => String(s === null || s === undefined ? "" : s).replace(/[&<>"']/g, (c) => ({
   "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
 }[c]));
 
