@@ -59,8 +59,13 @@ class ScanConfig:
     # requests when many endpoints × params × vectors are tested.
     max_total_test_requests: int = 5000
     rate_limit_pause: float = 3.0   # pause when 429 observed (seconds)
-    # 0 = unlimited (honors the full per-parameter case library); >0 caps requests
-    max_test_requests_per_endpoint: int = 0
+    # Hard cap on total injection test requests per individual endpoint.
+    # 0 = unlimited. Prevents a single endpoint (e.g. a sitemap.xml that was
+    # misclassified) from consuming the entire global budget before the scan
+    # moves on to other endpoints. With 300 cases per param and several
+    # params per endpoint, one endpoint could otherwise eat all 5,000 requests.
+    # A bounded default ensures the scan spreads across many endpoints.
+    max_test_requests_per_endpoint: int = 500
     # Fuzz delivery vectors applied to every parameter. "query"/"form" use the
     # full selected library; secondary vectors use a capped rotation so vector
     # coverage is added without unbounded request growth.

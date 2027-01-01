@@ -319,7 +319,7 @@ class XssEngine:
         )
 
     def _process_case(self, ep, param, case, vector, counters, sent_box,
-                      budget=None) -> None:
+                      budget=None, ep_budget=None) -> None:
         if self.state.is_cancelled():
             with self._counter_lock:
                 counters["skipped"] += 1
@@ -340,6 +340,8 @@ class XssEngine:
                 sent_box[0] += 1
                 if budget is not None:
                     budget[0] += 1
+                if ep_budget is not None:
+                    ep_budget[0] += 1
                 slot_granted = True
         if not slot_granted:
             return
@@ -440,7 +442,8 @@ class XssEngine:
 
     def _run_param(self, ep: Endpoint, param: str, cases: List[Dict[str, str]],
                    allowed_vectors: Optional[set] = None,
-                   budget: Optional[list] = None) -> Dict[str, int]:
+                   budget: Optional[list] = None,
+                   ep_budget: Optional[list] = None) -> Dict[str, int]:
         counters = {
             "total": len(cases), "executed": 0, "blocked": 0, "skipped": 0,
             "failed": 0, "inconclusive": 0, "confirmed_observation": 0,
@@ -457,7 +460,7 @@ class XssEngine:
 
         def _dispatch(vec: str, subset: List[Dict[str, str]]) -> None:
             with ThreadPoolExecutor(max_workers=workers) as pool:
-                futures = [pool.submit(self._process_case, ep, param, case, vec, counters, sent_box, budget)
+                futures = [pool.submit(self._process_case, ep, param, case, vec, counters, sent_box, budget, ep_budget)
                            for case in subset]
                 for fut in futures:
                     try:
@@ -736,6 +739,12 @@ class XssEngine:
             elif self._is_testable(ep):
                 no_param_eps.append(ep)
 
+        # Per-endpoint request budget: no single endpoint may consume more than
+        # max_test_requests_per_endpoint requests. Without this, a single
+        # endpoint (e.g. a misclassified sitemap.xml) can consume the entire
+        # global budget while hundreds of other endpoints go untested.
+        per_ep_cap = self.config.max_test_requests_per_endpoint
+
         for ep in own_param_eps + no_param_eps:
             if self.state.is_cancelled():
                 break
@@ -744,6 +753,7 @@ class XssEngine:
                     f"global request budget exhausted ({_requests_sent[0]}/{total_budget}); "
                     f"skipping remaining endpoints", "info")
                 break
+            _ep_requests = [0]
             skip_query_wp = False
             own = self.eligible_params(ep)
             if own:
@@ -820,8 +830,14 @@ class XssEngine:
                     f"no write points on {ep.path}; skipping injection", "info")
                 continue
             for param, allowed_vecs in confirmed.items():
+                if per_ep_cap > 0 and _ep_requests[0] >= per_ep_cap:
+                    self.state.log_activity(
+                        f"per-endpoint budget exhausted on {ep.path} "
+                        f"({_ep_requests[0]}/{per_ep_cap}); moving to next endpoint",
+                        "info")
+                    break
                 c = self._run_param(ep, param, cases, allowed_vectors=allowed_vecs,
-                                    budget=_requests_sent)
+                                    budget=_requests_sent, ep_budget=_ep_requests)
                 totals["params"] += 1
                 for k in ("total", "executed", "blocked", "skipped", "failed",
                           "inconclusive", "confirmed_observation"):

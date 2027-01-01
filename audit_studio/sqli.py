@@ -125,7 +125,7 @@ class SqliEngine:
         )
 
     def _run_case(self, ep, param, case, vector, counters, sent, baseline_key,
-                  budget=None) -> None:
+                  budget=None, ep_budget=None) -> None:
         if self.state.is_cancelled():
             counters["skipped"] += 1
             self.state.add_sqli(self._obs(ep, param, case, "skipped",
@@ -145,6 +145,8 @@ class SqliEngine:
         sent[0] += 1
         if budget is not None:
             budget[0] += 1
+        if ep_budget is not None:
+            ep_budget[0] += 1
         try:
             _lbl, resp = self._send_vector(ep, param, case["payload"], vector)
         except Exception as e:  # noqa: BLE001
@@ -531,6 +533,12 @@ class SqliEngine:
             elif self._is_testable(ep):
                 no_param_eps.append(ep)
 
+        # Per-endpoint request budget: no single endpoint may consume more than
+        # max_test_requests_per_endpoint requests. Without this, a single
+        # endpoint (e.g. a misclassified sitemap.xml) can consume the entire
+        # global budget while hundreds of other endpoints go untested.
+        per_ep_cap = self.config.max_test_requests_per_endpoint
+
         for ep in own_param_eps + no_param_eps:
             if self.state.is_cancelled():
                 break
@@ -539,6 +547,7 @@ class SqliEngine:
                     f"SQLi global request budget exhausted "
                     f"({_sqli_budget[0]}/{total_budget}); skipping remaining endpoints", "info")
                 break
+            _ep_requests = [0]
             skip_query_wp = False
             own = self.eligible_params(ep)
             if own:
@@ -613,11 +622,17 @@ class SqliEngine:
                 continue
             cap = self.config.fuzz_cases_per_vector
             for param, confirmed_vecs in confirmed.items():
+                if per_ep_cap > 0 and _ep_requests[0] >= per_ep_cap:
+                    self.state.log_activity(
+                        f"SQLi per-endpoint budget exhausted on {ep.path} "
+                        f"({_ep_requests[0]}/{per_ep_cap}); moving to next endpoint",
+                        "info")
+                    break
                 # Primary (confirmed) vector: full selected library.
                 # Secondary (confirmed) vectors: capped rotation.
                 primary_vec = confirmed_vecs[0]
                 c = self._run_param(ep, param, cases, primary_vec,
-                                    budget=_sqli_budget)
+                                    budget=_sqli_budget, ep_budget=_ep_requests)
                 totals["params"] += 1
                 for k in ("total", "executed", "blocked", "skipped", "failed",
                           "inconclusive", "confirmed_observation"):
@@ -625,7 +640,7 @@ class SqliEngine:
                 for vec in confirmed_vecs[1:]:
                     subset = cases if cap <= 0 else cases[:cap]
                     c = self._run_param(ep, param, subset, vec,
-                                        budget=_sqli_budget)
+                                        budget=_sqli_budget, ep_budget=_ep_requests)
                     totals["params"] += 1
                     for k in ("total", "executed", "blocked", "skipped", "failed",
                               "inconclusive", "confirmed_observation"):
@@ -638,7 +653,7 @@ class SqliEngine:
         return totals
 
     def _run_param(self, ep: Endpoint, param: str, cases: List[Dict[str, str]],
-                   vector: str, budget=None) -> Dict[str, int]:
+                   vector: str, budget=None, ep_budget=None) -> Dict[str, int]:
         counters = {
             "total": len(cases), "executed": 0, "blocked": 0, "skipped": 0,
             "failed": 0, "inconclusive": 0, "confirmed_observation": 0,
@@ -648,5 +663,5 @@ class SqliEngine:
         self._baseline(ep, param, vector)
         for case in cases:
             self._run_case(ep, param, case, vector, counters, sent, baseline_key,
-                           budget=budget)
+                           budget=budget, ep_budget=ep_budget)
         return counters
