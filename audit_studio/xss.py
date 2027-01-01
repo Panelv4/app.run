@@ -326,8 +326,9 @@ class XssEngine:
             self.state.add_xss(self._obs(ep, param, case, "skipped",
                                          vector=vector, notes="scan cancelled"))
             return
-        cap = self.config.max_test_requests_per_endpoint
-        total_cap = self.config.max_total_test_requests
+        # test_all_endpoints: ignore all budget caps so every case is sent.
+        cap = 0 if self.config.test_all_endpoints else self.config.max_test_requests_per_endpoint
+        total_cap = 0 if self.config.test_all_endpoints else self.config.max_total_test_requests
         # reserve a slot under the lock so the cap is respected across threads
         with self._counter_lock:
             if cap and sent_box[0] >= cap:
@@ -624,12 +625,22 @@ class XssEngine:
     def _capped_cases(self, cases: List[Dict[str, str]]) -> List[Dict[str, str]]:
         """Cap the case list per endpoint+param to prevent repetition.
 
-        Without a cap, the full 20,000+ payload library runs against every
-        endpoint×param×vector combination, producing hundreds of thousands of
-        repeated requests on the same endpoint. The cap keeps coverage high
-        (all four categories are interleaved via _select_cases) while
-        eliminating redundant probes.
+        When the user explicitly sets ``xss_cases_per_param``, that value is
+        the effective cap — it takes precedence and the internal
+        ``max_cases_per_endpoint_param`` does NOT override it. The user's
+        selection is respected exactly.
+
+        When the user leaves the count at 0 (full library), the internal
+        ``max_cases_per_endpoint_param`` cap is applied to prevent the full
+        20,000+ library from being fired at every endpoint×param×vector
+        combination.
         """
+        # User's explicit selection wins — never override it.
+        user_cap = self.config.xss_cases_per_param
+        if user_cap and user_cap > 0:
+            if len(cases) > user_cap:
+                return cases[:user_cap]
+            return cases
         cap = self.config.max_cases_per_endpoint_param
         if cap <= 0 or len(cases) <= cap:
             return cases
@@ -701,14 +712,15 @@ class XssEngine:
         per_param = self.config.xss_cases_per_param or library_size
         cases = _select_cases(per_param)
         # Apply the per-endpoint-param case cap to eliminate repetition.
-        # This is the key anti-repetition control: without it, the full
-        # 20,000+ library runs against every endpoint×param×vector combo,
-        # producing hundreds of thousands of redundant requests on the same
-        # endpoint.
+        # When the user set an explicit xss_cases_per_param, _capped_cases
+        # respects it exactly; the internal cap only applies to the full
+        # library (user count = 0).
         cases = self._capped_cases(cases)
+        user_sel = self.config.xss_cases_per_param
+        eff_cap = user_sel if user_sel else self.config.max_cases_per_endpoint_param
         self.state.log_activity(
             f"Injection payload library: {len(cases)} cases per endpoint-param "
-            f"(cap={self.config.max_cases_per_endpoint_param})", "info")
+            f"(user={user_sel or 'full'}, cap={eff_cap})", "info")
 
         # Test every discovered parameter against every eligible endpoint.
         global_params = self._global_params()
@@ -724,7 +736,14 @@ class XssEngine:
         # Global request budget: track total injection test requests sent across
         # the entire scan. When the cap is hit, remaining endpoints are skipped
         # so the scan doesn't exhaust time/requests on repetitive testing.
-        total_budget = self.config.max_total_test_requests
+        # test_all_endpoints removes all budget caps so every endpoint is tested.
+        if self.config.test_all_endpoints:
+            total_budget = 0
+            self.state.log_activity(
+                "test_all_endpoints enabled — global and per-endpoint request "
+                "budgets removed; every endpoint will be tested", "info")
+        else:
+            total_budget = self.config.max_total_test_requests
         _requests_sent = [0]
 
         # Prioritize endpoints that declare their own parameters (forms, query
@@ -743,7 +762,8 @@ class XssEngine:
         # max_test_requests_per_endpoint requests. Without this, a single
         # endpoint (e.g. a misclassified sitemap.xml) can consume the entire
         # global budget while hundreds of other endpoints go untested.
-        per_ep_cap = self.config.max_test_requests_per_endpoint
+        # test_all_endpoints removes this cap so every endpoint is fully tested.
+        per_ep_cap = 0 if self.config.test_all_endpoints else self.config.max_test_requests_per_endpoint
 
         for ep in own_param_eps + no_param_eps:
             if self.state.is_cancelled():

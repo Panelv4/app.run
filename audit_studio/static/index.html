@@ -78,15 +78,19 @@
           <input id="cfgConc" type="number" value="6" min="1" max="12">
         </label>
         <label>XSS cases / param
-          <input id="cfgXss" type="number" value="100" min="1">
+          <input id="cfgXss" type="number" value="100" min="1" placeholder="0 = all">
         </label>
         <label>SQLi cases / param
-          <input id="cfgSqli" type="number" value="100" min="1">
+          <input id="cfgSqli" type="number" value="100" min="1" placeholder="0 = all">
         </label>
         <label>Extra origins (comma)
           <input id="cfgOrigins" type="text" placeholder="https://extra.example">
         </label>
       </div>
+      <label class="check-row" style="margin-top:12px">
+        <input id="cfgTestAll" type="checkbox">
+        Test every endpoint (removes request budget caps — no endpoint is skipped)
+      </label>
       <div class="modal-actions">
         <button class="btn" id="cancelScanBtn">Cancel</button>
         <button class="btn btn-primary" id="startScanBtn">Start Scan</button>

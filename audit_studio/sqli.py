@@ -131,12 +131,13 @@ class SqliEngine:
             self.state.add_sqli(self._obs(ep, param, case, "skipped",
                                           vector=vector, notes="scan cancelled"))
             return
-        if self.config.max_test_requests_per_endpoint and sent[0] >= self.config.max_test_requests_per_endpoint:
+        # test_all_endpoints: ignore all budget caps so every case is sent.
+        if not self.config.test_all_endpoints and self.config.max_test_requests_per_endpoint and sent[0] >= self.config.max_test_requests_per_endpoint:
             counters["skipped"] += 1
             self.state.add_sqli(self._obs(ep, param, case, "skipped",
                                           vector=vector, notes="request cap reached"))
             return
-        total_cap = self.config.max_total_test_requests
+        total_cap = 0 if self.config.test_all_endpoints else self.config.max_total_test_requests
         if total_cap > 0 and budget is not None and budget[0] >= total_cap:
             counters["skipped"] += 1
             self.state.add_sqli(self._obs(ep, param, case, "skipped",
@@ -501,12 +502,20 @@ class SqliEngine:
         per_param = self.config.sqli_cases_per_param or library_size
         cases = SQLI_CASES[:per_param]
         # Apply the per-endpoint-param case cap to eliminate repetition.
+        # When the user set an explicit sqli_cases_per_param, that value is
+        # the effective cap — it takes precedence over the internal cap.
         cap_per_param = self.config.max_cases_per_endpoint_param
-        if cap_per_param > 0 and len(cases) > cap_per_param:
+        user_sel = self.config.sqli_cases_per_param
+        if user_sel and user_sel > 0:
+            # User's explicit selection wins — never override it.
+            if len(cases) > user_sel:
+                cases = cases[:user_sel]
+        elif cap_per_param > 0 and len(cases) > cap_per_param:
             cases = cases[:cap_per_param]
+        eff_cap = user_sel if user_sel else cap_per_param
         self.state.log_activity(
             f"SQLi payload library: {len(cases)} cases per endpoint-param "
-            f"(cap={self.config.max_cases_per_endpoint_param})", "info")
+            f"(user={user_sel or 'full'}, cap={eff_cap})", "info")
 
         # Test every discovered parameter against every eligible endpoint.
         global_params = self._global_params()
@@ -521,8 +530,15 @@ class SqliEngine:
                   "params": 0}
         # Global request budget for SQLi (shared with the XSS engine's budget
         # to prevent the two engines from combined to sending unbounded requests).
+        # test_all_endpoints removes all budget caps so every endpoint is tested.
+        if self.config.test_all_endpoints:
+            total_budget = 0
+            self.state.log_activity(
+                "test_all_endpoints enabled — global and per-endpoint request "
+                "budgets removed; every endpoint will be tested", "info")
+        else:
+            total_budget = self.config.max_total_test_requests
         _sqli_budget = [0]
-        total_budget = self.config.max_total_test_requests
         # Prioritize endpoints that declare their own parameters: test them
         # first so a cut-short scan still reaches the likely injection targets.
         own_param_eps: List[Endpoint] = []
@@ -537,7 +553,8 @@ class SqliEngine:
         # max_test_requests_per_endpoint requests. Without this, a single
         # endpoint (e.g. a misclassified sitemap.xml) can consume the entire
         # global budget while hundreds of other endpoints go untested.
-        per_ep_cap = self.config.max_test_requests_per_endpoint
+        # test_all_endpoints removes this cap so every endpoint is fully tested.
+        per_ep_cap = 0 if self.config.test_all_endpoints else self.config.max_test_requests_per_endpoint
 
         for ep in own_param_eps + no_param_eps:
             if self.state.is_cancelled():

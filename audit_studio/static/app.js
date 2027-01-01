@@ -418,6 +418,7 @@ $("startScanBtn").addEventListener("click", async () => {
     delay: +$("cfgDelay").value, timeout: +$("cfgTimeout").value,
     max_concurrency: +$("cfgConc").value, xss_cases_per_param: +$("cfgXss").value,
     sqli_cases_per_param: +$("cfgSqli").value,
+    test_all_endpoints: $("cfgTestAll").checked,
   };
   const origins = $("cfgOrigins").value.split(",").map((s) => s.trim()).filter(Boolean);
   try {

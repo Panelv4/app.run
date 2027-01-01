@@ -44,16 +44,27 @@ class ScanConfig:
     accept_encoding: str = "gzip, deflate"
 
     # --- Testing policy --------------------------------------------------
-    # 0 = use the full injection payload library (10,000+ cases)
+    # Number of injection payloads to test per parameter. 0 = use the full
+    # injection payload library (10,000+ cases). When set explicitly, this
+    # value is the effective per-param cap — the internal max_cases_per_endpoint_param
+    # does NOT override it.
     xss_cases_per_param: int = 0
-    # 0 = use the full SQLi payload library
+    # Number of SQLi payloads to test per parameter. 0 = use the full SQLi
+    # payload library. When set explicitly, this value is the effective
+    # per-param cap — the internal max_cases_per_endpoint_param does NOT
+    # override it.
     sqli_cases_per_param: int = 0
     # Hard cap on injection cases per endpoint+param combo. 0 = unlimited.
-    # Prevents the full 20,000+ payload library from being fired at every
-    # endpoint×param×vector combination, which causes massive repetition on
-    # sites with many endpoints. A bounded default keeps coverage high while
-    # eliminating redundant probes on the same endpoint.
+    # Only applies when the user did NOT set an explicit xss_cases_per_param /
+    # sqli_cases_per_param (i.e. 0 = full library). Prevents the full 20,000+
+    # payload library from being fired at every endpoint×param×vector
+    # combination, which causes massive repetition on sites with many endpoints.
     max_cases_per_endpoint_param: int = 300
+    # When True, every discovered endpoint is tested — budget caps
+    # (max_total_test_requests, max_test_requests_per_endpoint) are removed
+    # so no endpoint is skipped due to request limits. Use this to ensure
+    # full endpoint coverage. Default False keeps scans bounded on large sites.
+    test_all_endpoints: bool = False
     # Global cap on total injection test requests across the entire scan.
     # 0 = unlimited. Prevents the scan from sending an unbounded number of
     # requests when many endpoints × params × vectors are tested.
