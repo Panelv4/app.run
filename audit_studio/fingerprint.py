@@ -42,7 +42,11 @@ def error_signature(body: str) -> str:
         markers.append("sql_error")
     if "mysql" in low and ("error" in low or "syntax" in low):
         markers.append("mysql")
-    if "postgresql" in low or "pg_query" in low or "pg_" in low and "error" in low:
+    if ("postgresql" in low or "pg_query" in low
+            or "pg_exec" in low or "pg_prepare" in low
+            or "syntax error at or near" in low
+            or "error:  syntax error" in low
+            or "pg_" in low and "syntax error" in low):
         markers.append("postgres")
     if "ora-" in low:
         markers.append("oracle")
