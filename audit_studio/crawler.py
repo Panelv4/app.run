@@ -76,6 +76,11 @@ def classify(path: str, content_type: str = "") -> str:
                    ".woff", ".woff2", ".ttf", ".eot", ".map", ".gif", ".webp",
                    ".mp4", ".xlsx", ".pdf")):
         return "static"
+    # Sitemap files at any path depth are config, never injection targets.
+    # e.g. /sitemap/sitemap.xml or /sitemaps/index.xml must be skipped.
+    segments = re.split(r"[/_\-.]", p)
+    if any(seg in ("sitemap", "sitemaps", "sitemap_index") for seg in segments):
+        return "config"
     # Use word-boundary matching for keywords so "me" in "fontawesome" or
     # "me" in "homework" doesn't trigger a false "user" classification.
     # Split the path into segments and match keywords as whole words.
