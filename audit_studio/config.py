@@ -116,6 +116,22 @@ class ScanConfig:
     # parameters are prioritised first; the cap keeps the scan practical.
     max_baseline_fetches: int = 0
 
+    # --- OAST (out-of-band injection) ---------------------------------
+    # Callback domain for OAST (out-of-band) injection detection. When set,
+    # OAST payloads are sent with this domain substituted as the callback
+    # target.  The engine detects OAST by observing response indicators
+    # (DNS/connection errors, delays) consistent with an attempted outbound
+    # request.  Leave empty to disable OAST payload testing.
+    oast_callback_domain: str = ""
+    # --- Tamper-script WAF bypass ------------------------------------
+    # Named tamper chain to apply to payloads when a WAF is detected.
+    # Available chains: space_comment, case_space, mid_space, hex_space,
+    # full_bypass, double_encode, char_space, maximum. Empty = no tampering.
+    tamper_chain: str = ""
+    # Max tampered payloads to test per parameter when WAF is detected.
+    # Bounds the extra requests from tamper re-testing.
+    max_tampered_cases: int = 30
+
     def origins(self) -> List[str]:
         """Return the set of authorized origins for this scan."""
         out: List[str] = []

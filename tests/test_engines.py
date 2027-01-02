@@ -617,6 +617,129 @@ class FuzzVectorTests(unittest.TestCase):
                              "header")
 
 
+class TamperEngineTests(unittest.TestCase):
+    """Tests for the tamper-script WAF bypass engine."""
+
+    def test_tamper_chains_available(self):
+        from audit_studio.tamper import all_chain_names, all_tamper_names
+        chains = all_chain_names()
+        tampers = all_tamper_names()
+        self.assertIn("space2comment", tampers)
+        self.assertIn("random_case", tampers)
+        self.assertIn("mid_comment", tampers)
+        for required in ("space_comment", "case_space", "mid_space",
+                         "full_bypass", "maximum"):
+            self.assertIn(required, chains)
+
+    def test_space2comment_replaces_spaces(self):
+        from audit_studio.tamper import apply_tamper
+        result = apply_tamper("' OR 1=1--", "space2comment")
+        self.assertEqual(result, "'/**/OR/**/1=1--")
+
+    def test_mid_comment_breaks_keywords(self):
+        from audit_studio.tamper import apply_tamper
+        result = apply_tamper("UNION SELECT NULL--", "mid_comment")
+        self.assertIn("/**/", result)
+        # The keyword should be broken but still contain its letters
+        self.assertIn("UN", result)
+        self.assertIn("ION", result)
+
+    def test_random_case_preserves_semantics(self):
+        from audit_studio.tamper import apply_tamper
+        result = apply_tamper("SELECT NULL", "random_case")
+        # The word SELECT should still be present (case-insensitive)
+        self.assertEqual(result.upper().replace(" ", ""), "SELECTNULL")
+
+    def test_double_url_encode(self):
+        from audit_studio.tamper import apply_tamper
+        result = apply_tamper("' OR 1=1--", "double_url_encode")
+        self.assertIn("%25", result)
+
+    def test_chain_composition(self):
+        from audit_studio.tamper import apply_chain
+        # full_bypass = mid_comment + random_case + space2comment
+        result = apply_chain("' OR 1=1--", "full_bypass")
+        self.assertIn("/**/", result)
+
+
+class OastPayloadTests(unittest.TestCase):
+    """Tests for OAST (out-of-band) SQLi payloads."""
+
+    def test_oast_payloads_in_library(self):
+        from audit_studio.sqli_cases import SQLI_CASES, dimension_counts
+        dims = dimension_counts()
+        self.assertIn("oast", dims, "OAST dimension must be in the payload library")
+        self.assertGreater(dims["oast"], 0, "must have OAST payloads")
+
+    def test_oast_payloads_contain_callback_placeholder(self):
+        from audit_studio.sqli_cases import SQLI_CASES
+        oast = [c for c in SQLI_CASES if c["dimension"] == "oast"]
+        # All OAST payloads should have the callback domain substituted
+        for c in oast:
+            self.assertIn("oast.callback.local", c["raw_payload"],
+                          f"OAST payload missing callback: {c['raw_payload']}")
+
+    def test_oast_covers_multiple_dbms(self):
+        from audit_studio.sqli_cases import SQLI_CASES
+        oast_raw = " ".join(c["raw_payload"] for c in SQLI_CASES
+                            if c["dimension"] == "oast")
+        low = oast_raw.lower()
+        # Should cover MySQL (LOAD_FILE, UTL_HTTP), MSSQL (xp_cmdshell),
+        # PostgreSQL (COPY TO PROGRAM), Oracle (UTL_HTTP)
+        self.assertIn("load_file", low)
+        self.assertIn("xp_cmdshell", low)
+        self.assertIn("copy", low)
+        self.assertIn("utl_http", low)
+
+
+class HeuristicReductionTests(unittest.TestCase):
+    """Tests for heuristic payload reduction (dedup)."""
+
+    def test_dedup_identical_payloads(self):
+        """Duplicate (payload, encoding) pairs should be skipped."""
+        from audit_studio.config import ScanConfig
+        from audit_studio.state import ScanState
+        from audit_studio.sqli import SqliEngine
+        from audit_studio.models import Endpoint
+        from audit_studio.httpclient import ScopedHttpClient
+        import threading, time
+        from http.server import HTTPServer, BaseHTTPRequestHandler
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html")
+                self.end_headers()
+                self.wfile.write(b"<html><body>normal</body></html>")
+            def log_message(self, *a):
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), Handler)
+        port = server.server_address[1]
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            cfg = ScanConfig(target=f"http://127.0.0.1:{port}/",
+                             delay=0.0, timeout=5.0, retries=0)
+            state = ScanState(cfg, None)
+            state.client = ScopedHttpClient(cfg)
+            ep = Endpoint(url=f"http://127.0.0.1:{port}/?id=1", method="GET",
+                          params=["id"], forms=[], status=200,
+                          content_type="text/html", classification="app", path="/")
+            engine = SqliEngine(state, cfg)
+            # Build a case list with duplicates
+            case = {"id": "SQLI-999", "name": "dup", "dimension": "error_based",
+                    "payload": "'", "raw_payload": "'", "encoding": "raw"}
+            cases = [dict(case) for _ in range(20)]  # 20 identical cases
+            counters = engine._run_param(ep, "id", cases, "query")
+            # With heuristic reduction, identical payloads should be skipped
+            self.assertLess(counters["executed"], 20,
+                            "identical payloads should be deduplicated")
+            self.assertGreater(counters["skipped"], 0,
+                               "duplicate payloads should be skipped")
+        finally:
+            server.shutdown()
+
+
 class FingerprintEnhancementTests(unittest.TestCase):
     """Tests for DBMS fingerprinting, WAF detection, and blind SQLi confirmation."""
 

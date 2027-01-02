@@ -494,6 +494,29 @@ class XssEngine:
         # user chose a specific count, that count is the coverage guarantee.
         _confirmed_key = f"inj:{ep.url}:{param}:{primary}:{primary}"
         adaptive = not (self.config.xss_cases_per_param or 0)
+        # Heuristic payload reduction (sqlmap response-similarity dedup):
+        # deduplicate cases with identical (payload, context) pairs before
+        # dispatching.  Identical payloads in the same context produce the
+        # same response — sending them repeatedly wastes requests.  Only
+        # applies in full-library mode; explicit user counts are respected.
+        if adaptive:
+            seen_payloads: set = set()
+            deduped: List[Dict[str, str]] = []
+            for case in cases:
+                cp = case.get("payload", "")
+                ctx = case.get("context", "")
+                dk = (cp, ctx)
+                if dk in seen_payloads:
+                    counters["skipped"] += 1
+                    continue
+                seen_payloads.add(dk)
+                deduped.append(case)
+            if len(deduped) < len(cases):
+                self.state.log_activity(
+                    f"deduped {len(cases) - len(deduped)} identical "
+                    f"payloads for {ep.path} [param={param}] (heuristic reduction)",
+                    "info")
+            cases = deduped
         _dispatch(primary, cases)
         if adaptive and self.state.data_leak_seen(_confirmed_key):
             self.state.log_activity(

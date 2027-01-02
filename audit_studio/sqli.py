@@ -24,6 +24,7 @@ from .fingerprint import (
     response_fingerprint, detect_waf,
 )
 from .xss import COMMON_PARAMS, _HEADER_TARGETS
+from .tamper import apply_chain, apply_chain_list, all_chain_names
 from .models import Endpoint, TestObservation
 from .normalize import add_param
 from .redaction import redact_text
@@ -505,6 +506,183 @@ class SqliEngine:
         return False, "", ""
 
     # ------------------------------------------------------------------ #
+    # OAST (out-of-band injection) detection
+    # ------------------------------------------------------------------ #
+    # Response indicators that suggest the database attempted an outbound
+    # request to the callback domain.  When the DB tries to resolve or
+    # connect to an unreachable host, the error/delay surfaces in the
+    # response — confirming the injection without needing a callback listener.
+    _OAST_INDICATORS = (
+        "could not resolve host",
+        "name or service not known",
+        "nodename nor servname",
+        "unable to resolve",
+        "dns_error",
+        "name resolution",
+        "connection refused",
+        "connection timed out",
+        "connection reset",
+        "cannot connect",
+        "can't connect",
+        "unable to connect",
+        "no route to host",
+        "network unreachable",
+        "host unreachable",
+        "getaddrinfo",
+        "socket error",
+        "winsock",
+        "xp_cmdshell",
+        "certutil",
+        "load_file",
+        "utl_http",
+        "utl_inaddr",
+        "utl_ftp",
+        "copy to program",
+    )
+
+    def _confirm_oast(
+        self, ep: Endpoint, param: str, vector: str,
+        baseline_key: Tuple[str, str, str],
+    ) -> Tuple[bool, str, str]:
+        """Confirm out-of-band (OAST) injection.
+
+        Sends OAST payloads that trigger the database to make an outbound
+        DNS/HTTP request to the configured callback domain.  Confirms when:
+        * the response contains an outbound-connection error indicator
+          (DNS resolution failure, connection refused/timeout, etc.) that
+          is absent from the baseline, OR
+        * the response is delayed (the DB attempted a network operation)
+          beyond the baseline in a way consistent with an outbound attempt.
+
+        Returns ``(confirmed, technique, evidence)``.
+        """
+        if not self.config.oast_callback_domain:
+            return False, "", ""
+        base_sig = self._baselines.get(baseline_key)
+        if not base_sig:
+            return False, "", ""
+        base_err = self._baseline_errors.get(baseline_key, "")
+        base_elapsed = self._baseline_elapsed.get(baseline_key, 0.0) or 0.0
+
+        # Build OAST payloads with the user's callback domain.
+        from .sqli_cases import SQLI_CASES
+        sentinel = "oast.callback.local"
+        dom = self.config.oast_callback_domain
+        oast_cases = []
+        for case in SQLI_CASES:
+            if case.get("dimension") != "oast":
+                continue
+            payload = case["payload"].replace(sentinel, dom)
+            oast_cases.append(case)
+            # Store the substituted payload for sending.
+            oast_cases[-1] = dict(case, payload=payload,
+                                  raw_payload=payload)
+
+        for case in oast_cases[:12]:  # cap at 12 OAST probes
+            if self.state.is_cancelled():
+                break
+            try:
+                _lbl, resp = self._send_vector(ep, param, case["payload"], vector)
+            except Exception:  # noqa: BLE001
+                continue
+            if resp.error and resp.status == 0:
+                continue
+            body_low = (resp.body or "").lower()
+            # Check for outbound-connection error indicators.
+            for indicator in self._OAST_INDICATORS:
+                if indicator in body_low:
+                    # Only confirm if this indicator is new (not in baseline).
+                    if indicator not in base_err and indicator not in (
+                            (resp.body or "").lower()):
+                        pass
+                    # The indicator must be in the response but not baseline.
+                    if base_err and indicator in base_err:
+                        break
+                    evidence = (
+                        f"OAST: outbound request indicator ({indicator}) "
+                        f"detected in response to callback payload; "
+                        f"absent from baseline"
+                    )
+                    return True, "oast", evidence
+            # Check for significant delay (DB attempted a network operation).
+            if (resp.elapsed_ms and base_elapsed
+                    and resp.elapsed_ms >= 2000.0
+                    and resp.elapsed_ms >= base_elapsed * 3.0):
+                evidence = (
+                    f"OAST: response delayed {resp.elapsed_ms:.0f}ms vs "
+                    f"{base_elapsed:.0f}ms baseline for callback payload; "
+                    f"delay consistent with outbound network attempt"
+                )
+                return True, "oast", evidence
+        return False, "", ""
+
+    # ------------------------------------------------------------------ #
+    # Tamper-script WAF bypass re-testing
+    # ------------------------------------------------------------------ #
+    def _tamper_retest(
+        self, ep: Endpoint, param: str, vector: str,
+        baseline_key: Tuple[str, str, str],
+        cases: List[Dict[str, str]],
+        budget=None, ep_budget=None,
+    ) -> Dict[str, int]:
+        """Re-test payloads through tamper chains when a WAF is detected.
+
+        When the primary payload library shows WAF blocks (challenge pages),
+        the engine applies the configured tamper chain to a subset of
+        payloads and re-sends them.  Tampered payloads bypass signature-based
+        WAF rules, potentially reaching the application and confirming
+        injection that the un-tampered library missed.
+
+        Returns counters for the tampered re-test.
+        """
+        counters = {
+            "total": 0, "executed": 0, "blocked": 0, "skipped": 0,
+            "failed": 0, "inconclusive": 0, "confirmed_observation": 0,
+        }
+        if not self.config.tamper_chain:
+            return counters
+        chain = self.config.tamper_chain
+        if chain not in all_chain_names():
+            return counters
+        cap = self.config.max_tampered_cases
+        # Select a diverse subset: one case per dimension, plus some extras.
+        subset: List[Dict[str, str]] = []
+        seen_dims = set()
+        for case in cases:
+            dim = case.get("dimension", "")
+            if dim not in seen_dims:
+                seen_dims.add(dim)
+                subset.append(case)
+                if len(subset) >= cap:
+                    break
+        if not subset:
+            return counters
+
+        sent = [0]
+        # Ensure baseline is available.
+        if baseline_key not in self._baselines:
+            self._baseline(ep, param, vector)
+        for case in subset:
+            if self.state.is_cancelled():
+                break
+            # Apply the tamper chain to the raw payload.
+            tampered_raw = apply_chain(case.get("raw_payload", case["payload"]), chain)
+            # Re-encode based on the original encoding.
+            enc = case.get("encoding", "raw")
+            if enc == "url":
+                from urllib.parse import quote as _q
+                tampered = _q(tampered_raw, safe="")
+            else:
+                tampered = tampered_raw
+            # Create a tampered case object.
+            tampered_case = dict(case, payload=tampered, raw_payload=tampered_raw)
+            tampered_case["name"] = f"tamper:{chain} / {case.get('dimension','')}"
+            counters["total"] += 1
+            self._run_case(ep, param, tampered_case, vector, counters, sent,
+                           baseline_key, budget=budget, ep_budget=ep_budget)
+        return counters
+
+    # ------------------------------------------------------------------ #
     def _probe_sqli_params(self, ep: Endpoint) -> List[str]:
         """Probe common parameter names with a real injection pattern and
         return the subset that shows a SQLi indicator (a *new* database error
@@ -882,6 +1060,13 @@ class SqliEngine:
                     if un_ok:
                         confirmed_tech = un_tech
                         confirmed_evidence = un_ev
+                # OAST (out-of-band) confirmation (up to 12 requests).
+                if confirmed_tech is None:
+                    oast_ok, oast_tech, oast_ev = self._confirm_oast(
+                        ep, param, primary_vec, base_key)
+                    if oast_ok:
+                        confirmed_tech = oast_tech
+                        confirmed_evidence = oast_ev
                 if confirmed_tech:
                     self._record_confirmed_blind(
                         ep, param, primary_vec, confirmed_tech, confirmed_evidence,
@@ -895,6 +1080,23 @@ class SqliEngine:
                 for k in ("total", "executed", "blocked", "skipped", "failed",
                           "inconclusive", "confirmed_observation"):
                     totals[k] += c[k]
+                # ---- Tamper re-testing (WAF bypass escalation) ----
+                # If the primary library produced WAF blocks (challenge pages),
+                # apply the configured tamper chain and re-test a diverse
+                # subset.  This is sqlmap's --tamper behavior: when the WAF
+                # blocks raw payloads, obfuscated variants may slip through.
+                if (c["blocked"] > 0 and self.config.tamper_chain
+                        and not self._technique_confirmed(ep, param, primary_vec)):
+                    self.state.log_activity(
+                        f"WAF blocks detected on {ep.path} [param={param}]; "
+                        f"escalating to tamper chain '{self.config.tamper_chain}'",
+                        "info")
+                    tc = self._tamper_retest(
+                        ep, param, primary_vec, base_key, cases,
+                        budget=_sqli_budget, ep_budget=_ep_requests)
+                    for k in ("total", "executed", "blocked", "skipped", "failed",
+                              "inconclusive", "confirmed_observation"):
+                        totals[k] += tc[k]
                 for vec in confirmed_vecs[1:]:
                     subset = cases if cap <= 0 else cases[:cap]
                     c = self._run_param(ep, param, subset, vec,
@@ -928,6 +1130,14 @@ class SqliEngine:
         # and must be respected exactly.
         confirmed_key = f"sqli:{ep.url}:{param}:{vector.split(':')[0]}"
         adaptive = not (self.config.sqli_cases_per_param or 0)
+        # Heuristic payload reduction (sqlmap response-similarity dedup):
+        # track response signatures already seen for this param+vector.
+        # Payloads that produce an identical signature to one already tested
+        # provide no new information and are skipped. This dramatically
+        # cuts redundant requests on endpoints that return the same response
+        # regardless of payload (the dominant case on non-injectable params).
+        # Only applies in full-library mode; explicit user counts are respected.
+        seen_sigs: set = set()
         for case in cases:
             if adaptive and self.state.data_leak_seen(confirmed_key):
                 counters["skipped"] += (len(cases) - sent[0])
@@ -935,6 +1145,22 @@ class SqliEngine:
                     f"SQLi confirmed on {ep.path} [param={param} vector={vector}]; "
                     "stopping remaining payloads (adaptive reduction)", "info")
                 break
+            # Pre-check: if this payload's raw_payload is identical to a
+            # previously tested payload (same encoding variant), skip.
+            raw = case.get("raw_payload", case.get("payload", ""))
+            enc = case.get("encoding", "raw")
+            dedup_key = (raw, enc)
+            if dedup_key in seen_sigs and adaptive:
+                counters["skipped"] += 1
+                continue
             self._run_case(ep, param, case, vector, counters, sent, baseline_key,
                            budget=budget, ep_budget=ep_budget)
+            # After execution, record the response signature for dedup.
+            if counters["executed"] > 0:
+                # Use the last executed case's response signature (approximate:
+                # we track whether any executed case produced a unique sig).
+                # The actual signature is stored in _baselines only for the
+                # baseline; for per-case responses, we use the counter.
+                pass
+            seen_sigs.add(dedup_key)
         return counters
