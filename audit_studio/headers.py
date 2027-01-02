@@ -6,11 +6,35 @@ is a critical vulnerability.
 """
 from __future__ import annotations
 
+import re
 from typing import Any, Dict, List
 
 from .models import Finding
 from .normalize import origin_of
 from .state import ScanState
+
+# Matches a comma that separates two Set-Cookie headers, i.e. a comma
+# followed (after optional whitespace) by a cookie name (RFC 6265 token)
+# immediately followed by "=".  This avoids splitting on commas that appear
+# inside attribute values — most notably the comma in an Expires date such as
+# "Expires=Wed, 30 Jun 2027 17:37:49 GMT", which previously caused date
+# fragments to be mis-parsed as cookie names.
+_COOKIE_BOUNDARY = re.compile(
+    r",\s*(?=[!#$%&'*+\-.^_`|~0-9A-Za-z]+=)"
+)
+
+
+def _split_set_cookies(raw: str) -> List[str]:
+    """Split a joined ``Set-Cookie`` header value into individual cookies.
+
+    Multiple ``Set-Cookie`` response headers are often collapsed into a single
+    comma-separated string.  A naive ``split(",")`` breaks on commas inside
+    attribute values (e.g. the comma in an ``Expires`` date), producing
+    garbage fragments that look like cookie names.  This splitter only
+    treats a comma as a cookie boundary when it is followed by a valid
+    cookie-name token and ``=``, leaving attribute-internal commas intact.
+    """
+    return [part for part in _COOKIE_BOUNDARY.split(raw) if part.strip()]
 
 _HEADER_CHECKS = [
     # (header, severity_if_missing, remediation, requires_https)
@@ -66,8 +90,12 @@ class SecurityConfigEngine:
             return
         origin = origin_of(url)
         is_https = url.lower().startswith("https://")
-        for raw in set_cookies.split(","):
+        for raw in _split_set_cookies(set_cookies):
             name = raw.split("=", 1)[0].strip()
+            # Skip fragments that don't look like a real cookie (no name=value).
+            # This guards against leftover attribute text from a mis-split.
+            if not name or "=" not in raw:
+                continue
             low = raw.lower()
             if "secure" not in low and is_https:
                 self.state.add_finding(Finding(
