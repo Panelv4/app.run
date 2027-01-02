@@ -19,7 +19,10 @@ from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import quote, urlencode
 
 from .config import ScanConfig
-from .fingerprint import body_fingerprint, error_signature, response_fingerprint
+from .fingerprint import (
+    body_fingerprint, error_signature, fingerprint_dbms,
+    response_fingerprint, detect_waf,
+)
 from .xss import COMMON_PARAMS, _HEADER_TARGETS
 from .models import Endpoint, TestObservation
 from .normalize import add_param
@@ -186,6 +189,19 @@ class SqliEngine:
                       "not executed)"))
             return
 
+        # WAF detection: if the response is a WAF challenge page, the injection
+        # payload never reached the application. Any response differential is
+        # caused by the WAF interception, not the injection — suppress it as a
+        # false-positive guard (matches sqlmap's WAF-aware behavior).
+        _waf = detect_waf(resp.body, resp.headers)
+        if _waf and not sig_err:
+            counters["blocked"] += 1
+            self.state.add_sqli(self._obs(
+                ep, param, case, "executed", vector=vector, executed=True,
+                notes=f"WAF challenge detected ({_waf}); payload intercepted "
+                      "before reaching application; differential suppressed"))
+            return
+
         sig = (resp.status, resp.length, body_fingerprint(resp.body))
         sig_err = error_signature(resp.body)
         evidence = redact_text(resp.body[:160])
@@ -249,6 +265,7 @@ class SqliEngine:
         key = f"sqli:{ep.url}:{param}:{vector.split(':')[0]}"
         if self.state.data_leak_seen(key):
             return
+        dbms = fingerprint_dbms(resp.body)
         self.state.add_finding(Finding(
             endpoint_url=ep.url,
             category="SQL Injection Vulnerability",
@@ -272,6 +289,7 @@ class SqliEngine:
                 "error_signature": sig_err,
                 "vector": vector,
                 "path": path_of(ep.url),
+                "dbms": dbms,
                 "notes": notes,
             },
         ))
@@ -300,6 +318,191 @@ class SqliEngine:
         el = float(elapsed_ms or 0.0)
         # absolute floor (seconds) and a 4x proportional floor
         return el >= 3000.0 and el >= (base * 4.0)
+
+    # ------------------------------------------------------------------ #
+    # Boolean blind SQLi — true/false paired confirmation
+    # ------------------------------------------------------------------ #
+    # (true_payload, false_payload) pairs that, when both accepted by the
+    # server, produce a consistent response differential: the true condition
+    # matches the baseline (or a "valid" response) while the false condition
+    # produces a different response. This is the technique sqlmap uses to
+    # confirm boolean-based blind injection without a database error.
+    _BOOLEAN_PAIRS = (
+        ("1 AND 1=1", "1 AND 1=2"),
+        ("1' AND '1'='1", "1' AND '1'='2"),
+        ("1\" AND \"1\"=\"1", "1\" AND \"1\"=\"2"),
+        ("1 AND 1=1--", "1 AND 1=2--"),
+        ("1' AND '1'='1'--", "1' AND '1'='2'--"),
+        ("1) AND (1=1", "1) AND (1=2"),
+        ("1' AND 'a'='a", "1' AND 'a'='b"),
+        ("1' OR '1'='1'--", "1' OR '1'='2'--"),
+    )
+
+    def _confirm_boolean_blind(
+        self, ep: Endpoint, param: str, vector: str,
+        baseline_key: Tuple[str, str, str],
+    ) -> Tuple[bool, str, str]:
+        """Confirm boolean-based blind SQLi via true/false paired probes.
+
+        Sends each (true, false) payload pair. A pair confirms injection when:
+        * the true-condition response matches the baseline (query succeeds),
+        * the false-condition response differs from the baseline (query fails),
+        * the true and false responses differ from each other.
+
+        Returns ``(confirmed, technique, evidence)``.
+        """
+        base_sig = self._baselines.get(baseline_key)
+        if not base_sig:
+            return False, "", ""
+        base_status, base_len, base_fp = base_sig
+        for true_payload, false_payload in self._BOOLEAN_PAIRS:
+            if self.state.is_cancelled():
+                break
+            try:
+                _lbl, true_resp = self._send_vector(ep, param, true_payload, vector)
+                _lbl2, false_resp = self._send_vector(ep, param, false_payload, vector)
+            except Exception:  # noqa: BLE001
+                continue
+            if true_resp.error and true_resp.status == 0:
+                continue
+            if false_resp.error and false_resp.status == 0:
+                continue
+            # Skip if either response is a WAF challenge / blocked.
+            waf_t = detect_waf(true_resp.body, true_resp.headers)
+            waf_f = detect_waf(false_resp.body, false_resp.headers)
+            if waf_t or waf_f:
+                continue
+            t_sig = (true_resp.status, true_resp.length, body_fingerprint(true_resp.body))
+            f_sig = (false_resp.status, false_resp.length, body_fingerprint(false_resp.body))
+            # True should match baseline; false should differ.
+            true_matches_base = (
+                true_resp.status == base_status
+                and abs(true_resp.length - base_len) <= max(32, base_len * 0.05)
+            )
+            false_differs = (
+                false_resp.status != base_status
+                or abs(false_resp.length - base_len) > max(32, base_len * 0.1)
+                or f_sig != base_sig
+            )
+            true_false_differ = t_sig != f_sig
+            if true_matches_base and false_differs and true_false_differ:
+                evidence = (
+                    f"boolean blind: true condition ({true_payload}) matched "
+                    f"baseline (status={true_resp.status}, len={true_resp.length}), "
+                    f"false condition ({false_payload}) differed (status={false_resp.status}, "
+                    f"len={false_resp.length})"
+                )
+                return True, "boolean_blind", evidence
+        return False, "", ""
+
+    def _technique_confirmed(self, ep: Endpoint, param: str,
+                             vector: str) -> bool:
+        """True if this param+vector was already confirmed by a prior technique
+        (avoids re-confirming the same parameter on secondary vectors)."""
+        key = f"sqli:confirmed:{ep.url}:{param}:{vector.split(':')[0]}"
+        return self.state.data_leak_seen(key)
+
+    def _record_confirmed_blind(self, ep, param, vector, technique,
+                                evidence: str, base_key) -> None:
+        """Record a confirmed blind injection (boolean or UNION) as a Finding."""
+        from .models import Finding
+        from .normalize import path_of
+        key = f"sqli:confirmed:{ep.url}:{param}:{vector.split(':')[0]}"
+        if self.state.data_leak_seen(key):
+            return
+        # DBMS fingerprint from the baseline response, if detectable.
+        base_resp = self.state.responses.get(ep.url)
+        dbms = ""
+        if base_resp and not base_resp.error:
+            dbms = fingerprint_dbms(base_resp.body)
+        self.state.add_finding(Finding(
+            endpoint_url=ep.url,
+            category="SQL Injection Vulnerability",
+            severity="high",
+            confidence="High",
+            indicator_count=1,
+            evidence=redact_text(evidence[:200]),
+            content_type=base_resp.content_type if base_resp else "",
+            engine="injection",
+            remediation=(
+                "Use parameterized queries / prepared statements for all database "
+                "access; never concatenate user input into SQL; validate and "
+                "sanitize input; suppress database error output in responses."
+            ),
+            details={
+                "parameter": param,
+                "technique": technique,
+                "vector": vector,
+                "path": path_of(ep.url),
+                "dbms": dbms,
+                "notes": evidence,
+            },
+        ))
+        self.state.log_activity(
+            f"CONFIRMED SQLi ({technique}) on {path_of(ep.url)} [param={param} vector={vector}]",
+            "warn",
+        )
+
+    # ------------------------------------------------------------------ #
+    # UNION SELECT blind confirmation
+    # ------------------------------------------------------------------ #
+    def _confirm_union_select(
+        self, ep: Endpoint, param: str, vector: str,
+        baseline_key: Tuple[str, str, str],
+    ) -> Tuple[bool, str, str]:
+        """Confirm UNION SELECT injection via column-count enumeration.
+
+        Sends ``1 UNION SELECT NULL,NULL,...`` with increasing column counts.
+        The correct column count produces a response that matches the baseline
+        (the query is accepted), while incorrect counts produce a different
+        response (column count mismatch). Confirms when a column count yields
+        a baseline-matching response while neighboring counts differ.
+
+        Returns ``(confirmed, technique, evidence)``.
+        """
+        base_sig = self._baselines.get(baseline_key)
+        if not base_sig:
+            return False, "", ""
+        base_status, base_len, base_fp = base_sig
+        for n in range(1, 11):
+            if self.state.is_cancelled():
+                break
+            nulls = ",".join(["NULL"] * n)
+            payload = f"1 UNION SELECT {nulls}--"
+            try:
+                _lbl, resp = self._send_vector(ep, param, payload, vector)
+            except Exception:  # noqa: BLE001
+                continue
+            if resp.error and resp.status == 0:
+                continue
+            if detect_waf(resp.body, resp.headers):
+                continue
+            resp_sig = (resp.status, resp.length, body_fingerprint(resp.body))
+            # A match to baseline means this column count was accepted.
+            if (resp.status == base_status
+                    and abs(resp.length - base_len) <= max(32, base_len * 0.1)
+                    and resp_sig == base_sig):
+                # Verify a different count *doesn't* match (to avoid FP from
+                # endpoints that ignore the param entirely).
+                test_payload = f"1 UNION SELECT {','.join(['NULL'] * (n + 1))}--"
+                try:
+                    _lbl2, resp2 = self._send_vector(ep, param, test_payload, vector)
+                except Exception:  # noqa: BLE001
+                    continue
+                if resp2.error and resp2.status == 0:
+                    continue
+                if detect_waf(resp2.body, resp2.headers):
+                    continue
+                sig2 = (resp2.status, resp2.length, body_fingerprint(resp2.body))
+                if sig2 != base_sig:
+                    evidence = (
+                        f"union select: column count {n} matched baseline "
+                        f"(status={resp.status}, len={resp.length}); "
+                        f"column count {n + 1} differed (status={resp2.status}, "
+                        f"len={resp2.length}) — query accepted at {n} columns"
+                    )
+                    return True, "union_select", evidence
+        return False, "", ""
 
     # ------------------------------------------------------------------ #
     def _probe_sqli_params(self, ep: Endpoint) -> List[str]:
@@ -645,9 +848,47 @@ class SqliEngine:
                         f"({_ep_requests[0]}/{per_ep_cap}); moving to next endpoint",
                         "info")
                     break
+                primary_vec = confirmed_vecs[0]
+
+                # ---- Confirmation phase: boolean blind + union select ----
+                # Before firing the full payload library, confirm injection
+                # using the two blind techniques sqlmap relies on:
+                #   1. Boolean blind: true/false condition pairs that produce
+                #      a consistent differential (true matches baseline, false
+                #      differs) — confirms boolean-based blind injection.
+                #   2. UNION SELECT: column-count enumeration where the correct
+                #      count matches the baseline while wrong counts differ —
+                #      confirms UNION-based injection.
+                # These confirmations need only a handful of requests but
+                # turn "inconclusive differential" into a confirmed finding,
+                # dramatically improving detection without extra payload cost.
+                base_key = (ep.url, param, primary_vec)
+                if base_key not in self._baselines:
+                    self._baseline(ep, param, primary_vec)
+                confirmed_tech = None
+                confirmed_evidence = ""
+                # Boolean blind confirmation (8 pairs = up to 16 requests).
+                if self.config.sqli_cases_per_param != 1 and not self._technique_confirmed(
+                        ep, param, primary_vec):
+                    bl_ok, bl_tech, bl_ev = self._confirm_boolean_blind(
+                        ep, param, primary_vec, base_key)
+                    if bl_ok:
+                        confirmed_tech = bl_tech
+                        confirmed_evidence = bl_ev
+                # UNION SELECT confirmation (up to 20 requests).
+                if confirmed_tech is None:
+                    un_ok, un_tech, un_ev = self._confirm_union_select(
+                        ep, param, primary_vec, base_key)
+                    if un_ok:
+                        confirmed_tech = un_tech
+                        confirmed_evidence = un_ev
+                if confirmed_tech:
+                    self._record_confirmed_blind(
+                        ep, param, primary_vec, confirmed_tech, confirmed_evidence,
+                        base_key)
+
                 # Primary (confirmed) vector: full selected library.
                 # Secondary (confirmed) vectors: capped rotation.
-                primary_vec = confirmed_vecs[0]
                 c = self._run_param(ep, param, cases, primary_vec,
                                     budget=_sqli_budget, ep_budget=_ep_requests)
                 totals["params"] += 1
@@ -678,7 +919,22 @@ class SqliEngine:
         sent = [0]
         baseline_key = (ep.url, param, vector)
         self._baseline(ep, param, vector)
+        # Adaptive reduction: once a confirmed finding is recorded for this
+        # param+vector (error-based, time-based, or blind confirmation),
+        # remaining payloads are skipped — matches sqlmap's early-stop
+        # behavior and avoids wasted requests. Only applies in "full library"
+        # mode (user did NOT set an explicit sqli_cases_per_param); when the
+        # user chose a specific count, that count is the coverage guarantee
+        # and must be respected exactly.
+        confirmed_key = f"sqli:{ep.url}:{param}:{vector.split(':')[0]}"
+        adaptive = not (self.config.sqli_cases_per_param or 0)
         for case in cases:
+            if adaptive and self.state.data_leak_seen(confirmed_key):
+                counters["skipped"] += (len(cases) - sent[0])
+                self.state.log_activity(
+                    f"SQLi confirmed on {ep.path} [param={param} vector={vector}]; "
+                    "stopping remaining payloads (adaptive reduction)", "info")
+                break
             self._run_case(ep, param, case, vector, counters, sent, baseline_key,
                            budget=budget, ep_budget=ep_budget)
         return counters

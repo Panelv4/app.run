@@ -373,6 +373,22 @@ class XssEngine:
                                          notes=f"request error: {resp.error}"))
             return
 
+        # WAF detection: if the response is a WAF challenge page, the payload
+        # never reached the application. A marker "reflection" in a WAF
+        # challenge page is meaningless (the WAF echoes its own challenge
+        # markup, not the payload). Suppress the reflection check entirely.
+        from .fingerprint import detect_waf
+        _waf = detect_waf(resp.body, resp.headers)
+        if _waf:
+            with self._counter_lock:
+                counters["blocked"] += 1
+            self.state.add_xss(self._obs(ep, param, case, "blocked",
+                                         vector=vector, executed=True,
+                                         reflection=False,
+                                         notes=f"WAF challenge detected ({_waf}); "
+                                               "payload intercepted before reaching application"))
+            return
+
         status, reflected, notes = self._reflection_status(case, resp.body, resp.content_type)
         with self._counter_lock:
             if status == "confirmed_observation":
@@ -470,7 +486,20 @@ class XssEngine:
                         pass
 
         # Primary vector: full selected library.
+        # Adaptive reduction: once a confirmed finding is recorded for this
+        # param+vector, remaining cases are skipped (matches sqlmap's
+        # early-stop behavior — once injectable, additional payloads add
+        # no value and waste requests/time). Only applies in "full library"
+        # mode (user did NOT set an explicit xss_cases_per_param); when the
+        # user chose a specific count, that count is the coverage guarantee.
+        _confirmed_key = f"inj:{ep.url}:{param}:{primary}:{primary}"
+        adaptive = not (self.config.xss_cases_per_param or 0)
         _dispatch(primary, cases)
+        if adaptive and self.state.data_leak_seen(_confirmed_key):
+            self.state.log_activity(
+                f"confirmed injection on {ep.path} [param={param} vector={primary}]; "
+                "stopping remaining payloads (adaptive reduction)", "info")
+            return counters
         # Secondary vectors: capped rotation so vector coverage is added
         # without unbounded request growth.
         for vec in vectors[1:]:

@@ -615,3 +615,147 @@ class FuzzVectorTests(unittest.TestCase):
         for f in header_findings:
             self.assertEqual(f.details.get("vector", "").split(":")[0],
                              "header")
+
+
+class FingerprintEnhancementTests(unittest.TestCase):
+    """Tests for DBMS fingerprinting, WAF detection, and blind SQLi confirmation."""
+
+    def test_fingerprint_dbms_detects_all_major_engines(self):
+        from audit_studio.fingerprint import fingerprint_dbms
+        cases = [
+            ("Error in your SQL syntax near 'x' at line 1", "mysql"),
+            ("pg_query(): syntax error at or near \"x\"", "postgresql"),
+            ("Microsoft SQL Server: Unclosed quotation mark", "mssql"),
+            ("ORA-00933: SQL command not properly ended", "oracle"),
+            ("sqlite3.OperationalError: near \"x\": syntax error", "sqlite"),
+            ("<html>normal page</html>", ""),
+        ]
+        for body, expected in cases:
+            result = fingerprint_dbms(body)
+            self.assertEqual(result, expected,
+                             f"body={body!r} expected {expected}, got {result}")
+
+    def test_detect_waf_challenge_pages(self):
+        from audit_studio.fingerprint import detect_waf
+        # Body-based WAF signatures
+        self.assertEqual(detect_waf("<title>Just a moment...</title>"), "cloudflare")
+        self.assertEqual(detect_waf("<title>Radware Captcha Page</title>"), "radware")
+        self.assertEqual(detect_waf("Access denied - Incapsula"), "imperva")
+        self.assertEqual(detect_waf("<h1>mod_security</h1> not acceptable"),
+                         "modsecurity")
+        # Header-based WAF fingerprints
+        self.assertEqual(detect_waf("", {"server": "cloudflare"}), "cloudflare")
+        self.assertEqual(detect_waf("", {"server": "AkamaiGHost"}), "akamai")
+        # No WAF
+        self.assertEqual(detect_waf("<html>normal</html>", {"server": "nginx"}), "")
+
+    def test_boolean_blind_confirmation(self):
+        """Boolean blind SQLi must be confirmed via true/false paired probes."""
+        import threading
+        from http.server import HTTPServer, BaseHTTPRequestHandler
+        from urllib.parse import urlparse, parse_qs
+        from audit_studio.config import ScanConfig
+        from audit_studio.state import ScanState
+        from audit_studio.sqli import SqliEngine
+        from audit_studio.models import Endpoint
+        from audit_studio.httpclient import ScopedHttpClient
+
+        class BlindHandler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                qs = parse_qs(urlparse(self.path).query)
+                val = qs.get("id", [""])[0]
+                if "1=1" in val and "AND" in val.upper():
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html")
+                    self.end_headers()
+                    self.wfile.write(b"<html><body>results: item1, item2</body></html>")
+                elif "1=2" in val and "AND" in val.upper():
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html")
+                    self.end_headers()
+                    self.wfile.write(b"<html><body>no results found</body></html>")
+                else:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html")
+                    self.end_headers()
+                    self.wfile.write(b"<html><body>item1, item2</body></html>")
+            def log_message(self, *a):
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), BlindHandler)
+        port = server.server_address[1]
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            cfg = ScanConfig(target=f"http://127.0.0.1:{port}/",
+                             delay=0.0, timeout=5.0, retries=0)
+            state = ScanState(cfg, None)
+            state.client = ScopedHttpClient(cfg)
+            ep = Endpoint(url=f"http://127.0.0.1:{port}/?id=1", method="GET",
+                          params=["id"], forms=[], status=200,
+                          content_type="text/html", classification="app", path="/")
+            engine = SqliEngine(state, cfg)
+            key = (ep.url, "id", "query")
+            engine._baseline(ep, "id", "query")
+            ok, tech, ev = engine._confirm_boolean_blind(ep, "id", "query", key)
+            self.assertTrue(ok, "boolean blind should be confirmed")
+            self.assertEqual(tech, "boolean_blind")
+            self.assertIn("true condition", ev)
+            self.assertIn("false condition", ev)
+        finally:
+            server.shutdown()
+
+    def test_union_select_confirmation(self):
+        """UNION SELECT injection must be confirmed via column-count enumeration."""
+        import threading
+        from http.server import HTTPServer, BaseHTTPRequestHandler
+        from urllib.parse import urlparse, parse_qs
+        from audit_studio.config import ScanConfig
+        from audit_studio.state import ScanState
+        from audit_studio.sqli import SqliEngine
+        from audit_studio.models import Endpoint
+        from audit_studio.httpclient import ScopedHttpClient
+
+        class UnionHandler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                qs = parse_qs(urlparse(self.path).query)
+                val = qs.get("id", [""])[0]
+                if "UNION SELECT" in val:
+                    n = val.count("NULL")
+                    if n == 3:
+                        self.send_response(200)
+                        self.send_header("Content-Type", "text/html")
+                        self.end_headers()
+                        self.wfile.write(b"<html><body>item1, item2, item3</body></html>")
+                    else:
+                        self.send_response(200)
+                        self.send_header("Content-Type", "text/html")
+                        self.end_headers()
+                        self.wfile.write(b"<html><body>column count mismatch</body></html>")
+                else:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html")
+                    self.end_headers()
+                    self.wfile.write(b"<html><body>item1, item2, item3</body></html>")
+            def log_message(self, *a):
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), UnionHandler)
+        port = server.server_address[1]
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            cfg = ScanConfig(target=f"http://127.0.0.1:{port}/",
+                             delay=0.0, timeout=5.0, retries=0)
+            state = ScanState(cfg, None)
+            state.client = ScopedHttpClient(cfg)
+            ep = Endpoint(url=f"http://127.0.0.1:{port}/?id=1", method="GET",
+                          params=["id"], forms=[], status=200,
+                          content_type="text/html", classification="app", path="/")
+            engine = SqliEngine(state, cfg)
+            key = (ep.url, "id", "query")
+            engine._baseline(ep, "id", "query")
+            ok, tech, ev = engine._confirm_union_select(ep, "id", "query", key)
+            self.assertTrue(ok, "union select should be confirmed")
+            self.assertEqual(tech, "union_select")
+            self.assertIn("column count", ev)
+        finally:
+            server.shutdown()
