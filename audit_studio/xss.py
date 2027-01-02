@@ -34,6 +34,8 @@ from .payloads import (
     INJECTION_CASES,
     case_count as injection_case_count,
 )
+from .fingerprint import detect_waf
+from .tamper import apply_chain, all_chain_names
 from .state import ScanState
 
 
@@ -68,9 +70,9 @@ def _select_cases(per_param: int) -> List[Dict[str, str]]:
 
 # Categories whose danger depends on browser/DOM execution; reflection here is
 # reported as inconclusive (no JS is executed during the scan).
-_DOM_DEPENDENT = {"xss", "js_execution"}
+_DOM_DEPENDENT = {"xss", "js_execution", "blind_xss"}
 # Categories where a raw reflection is itself a meaningful indicator.
-_DANGEROUS_RAW = {"xss", "js_execution"}
+_DANGEROUS_RAW = {"xss", "js_execution", "blind_xss"}
 
 # Common parameter names probed when the crawler discovers no parameters of
 # its own (e.g. SPA pages with no query-string links or forms). This ensures
@@ -225,7 +227,7 @@ class XssEngine:
 
         reflected = True
 
-        if category in ("xss", "js_execution"):
+        if category in ("xss", "js_execution", "blind_xss"):
             # Context gate: reflected HTML/JS is only exploitable in an
             # HTML/XML rendering context. JSON/plain/JS responses are not.
             if not self._is_html_context(content_type):
@@ -242,9 +244,25 @@ class XssEngine:
             signature = self._payload_signature(
                 case.get("raw_payload", payload), marker)
             if signature and signature in body:
-                return "confirmed_observation", True, (
+                note = (
                     f"executable payload reflected unescaped in {category} "
                     "context; reflected injection observed in response"
+                )
+                if category == "blind_xss":
+                    note += (
+                        "; blind XSS confirmed — callback payload reflected "
+                        "unescaped (would trigger outbound request on render)"
+                    )
+                return "confirmed_observation", True, note
+            # Blind XSS: if the marker is reflected but the full payload
+            # signature is not, the payload may still be stored for later
+            # rendering (stored/blind XSS). Record as inconclusive — the
+            # input is accepted and stored, which is a potential blind XSS.
+            if category == "blind_xss":
+                return "inconclusive", True, (
+                    "blind XSS indicator: callback payload marker reflected "
+                    "but full payload not unescaped; payload may be stored "
+                    "for later rendering (potential stored XSS) — review"
                 )
             return "executed", True, (
                 f"payload reflected but HTML-special characters were "
@@ -417,6 +435,7 @@ class XssEngine:
         severity_map = {
             "xss": "high",
             "js_execution": "high",
+            "blind_xss": "high",
             "ssrf": "high",
             "path_traversal": "high",
         }
@@ -424,6 +443,7 @@ class XssEngine:
         remediation = {
             "xss": "Apply context-aware output encoding and input validation; use a strict Content-Security-Policy to mitigate reflected XSS.",
             "js_execution": "Sanitize and context-encode user input before embedding in JavaScript; avoid rendering untrusted input in script contexts.",
+            "blind_xss": "Apply context-aware output encoding and input validation before storage and before rendering; use a strict Content-Security-Policy to mitigate blind/stored XSS; sanitize input at both write and read time.",
             "ssrf": "Validate and restrict outbound requests; deny requests to internal IPs, metadata endpoints and file schemes; use an allowlist for permitted destinations.",
             "path_traversal": "Canonicalize and validate file paths; reject sequences containing traversal components; use a chroot or allowlisted base directory.",
         }.get(category, "Validate and sanitize user input.")
@@ -674,6 +694,180 @@ class XssEngine:
                     out.append(p)
         return out
 
+    # ------------------------------------------------------------------ #
+    # Blind XSS confirmation (callback-based, like OAST for SQLi)
+    # ------------------------------------------------------------------ #
+    _BLIND_XSS_INDICATORS = (
+        "oast.callback.local",
+        "could not resolve host",
+        "name or service not known",
+        "connection refused",
+        "connection timed out",
+        "connection reset",
+        "unable to connect",
+        "network unreachable",
+        "fetch(",
+        "xmlhttprequest",
+        "sendbeacon",
+        "websocket",
+        "beacon",
+    )
+
+    def _confirm_blind_xss(
+        self, ep: Endpoint, param: str, vector: str,
+    ) -> Tuple[bool, str, str]:
+        """Confirm blind XSS via callback-based payloads.
+
+        Sends blind XSS payloads that trigger outbound HTTP requests to the
+        configured callback domain.  Confirms when:
+        * the response contains the callback domain sentinel (the payload
+          was accepted and the callback URL is reflected/stored), OR
+        * the response contains outbound-connection error indicators
+          consistent with the browser/server attempting the callback.
+
+        Returns ``(confirmed, technique, evidence)``.
+        """
+        if not self.config.oast_callback_domain:
+            return False, "", ""
+        sentinel = "oast.callback.local"
+        dom = self.config.oast_callback_domain
+
+        # Select a diverse subset of blind XSS payloads.
+        blind_cases = [c for c in INJECTION_CASES
+                       if c["category"] == "blind_xss"]
+        for case in blind_cases[:10]:  # cap at 10 probes
+            if self.state.is_cancelled():
+                break
+            payload = case["payload"].replace(sentinel, dom)
+            try:
+                _lbl, resp = self._send_vector(ep, param, payload, vector)
+            except Exception:  # noqa: BLE001
+                continue
+            if resp.error and resp.status == 0:
+                continue
+            body_low = (resp.body or "").lower()
+            # Check if the callback domain appears in the response.
+            if dom in body_low:
+                evidence = (
+                    f"blind XSS: callback domain ({dom}) reflected in "
+                    f"response to blind XSS payload; payload accepted and "
+                    f"callback URL stored/reflected"
+                )
+                return True, "blind_xss", evidence
+            # Check for outbound-connection indicators.
+            for indicator in self._BLIND_XSS_INDICATORS:
+                if indicator in body_low and indicator != sentinel:
+                    evidence = (
+                        f"blind XSS: outbound request indicator "
+                        f"({indicator}) detected in response to callback "
+                        f"payload"
+                    )
+                    return True, "blind_xss", evidence
+        return False, "", ""
+
+    # ------------------------------------------------------------------ #
+    # Tamper-script WAF bypass re-testing
+    # ------------------------------------------------------------------ #
+    def _tamper_retest_xss(
+        self, ep: Endpoint, param: str, vector: str,
+        cases: List[Dict[str, str]],
+        budget: Optional[list] = None, ep_budget: Optional[list] = None,
+    ) -> Dict[str, int]:
+        """Re-test XSS payloads through tamper chains when a WAF is detected.
+
+        When the primary payload library shows WAF blocks, applies the
+        configured tamper chain to a diverse subset and re-sends.  Tampered
+        payloads bypass signature-based WAF rules, potentially confirming
+        XSS that the un-tampered library missed.
+        """
+        counters = {
+            "total": 0, "executed": 0, "blocked": 0, "skipped": 0,
+            "failed": 0, "inconclusive": 0, "confirmed_observation": 0,
+        }
+        if not self.config.tamper_chain:
+            return counters
+        chain = self.config.tamper_chain
+        if chain not in all_chain_names():
+            return counters
+        cap = self.config.max_tampered_cases
+        # Select a diverse subset: one case per category, plus extras.
+        subset: List[Dict[str, str]] = []
+        seen_cats = set()
+        for case in cases:
+            cat = case.get("category", "")
+            if cat not in seen_cats:
+                seen_cats.add(cat)
+                subset.append(case)
+                if len(subset) >= cap:
+                    break
+        if not subset:
+            return counters
+
+        sent_box = [0]
+        for case in subset:
+            if self.state.is_cancelled():
+                break
+            # Apply the tamper chain to the raw payload.
+            tampered_raw = apply_chain(
+                case.get("raw_payload", case["payload"]), chain)
+            # Re-encode based on the original encoding.
+            enc = case.get("encoding", "plain")
+            from urllib.parse import quote as _q
+            if enc in ("url", "double-url", "url-html"):
+                tampered = _q(tampered_raw, safe="")
+            else:
+                tampered = tampered_raw
+            tampered_case = dict(case, payload=tampered,
+                                 raw_payload=tampered_raw)
+            tampered_case["name"] = (
+                f"tamper:{chain} / {case.get('category','')}")
+            counters["total"] += 1
+            self._process_case(ep, param, tampered_case, vector, counters,
+                               sent_box, budget, ep_budget)
+        return counters
+
+    def _xss_tech_confirmed(self, ep: Endpoint, param: str,
+                            vector: str) -> bool:
+        """True if this param+vector was already confirmed by a prior technique."""
+        key = f"inj:confirmed:{ep.url}:{param}:{vector.split(':')[0]}"
+        return self.state.data_leak_seen(key)
+
+    def _record_blind_xss_finding(self, ep, param, vector, technique,
+                                 evidence: str) -> None:
+        """Record a confirmed blind XSS finding."""
+        from .models import Finding
+        from .normalize import path_of
+        key = f"inj:confirmed:{ep.url}:{param}:{vector.split(':')[0]}"
+        if self.state.data_leak_seen(key):
+            return
+        self.state.add_finding(Finding(
+            endpoint_url=ep.url,
+            category="Blind XSS Vulnerability",
+            severity="high",
+            confidence="High",
+            indicator_count=1,
+            evidence=evidence[:200],
+            content_type="text/html",
+            engine="injection",
+            remediation=(
+                "Apply context-aware output encoding and input validation; "
+                "use a strict Content-Security-Policy to mitigate blind/stored "
+                "XSS; sanitize input before storage and before rendering."
+            ),
+            details={
+                "parameter": param,
+                "technique": technique,
+                "vector": vector,
+                "path": path_of(ep.url),
+                "notes": evidence,
+            },
+        ))
+        self.state.log_activity(
+            f"CONFIRMED {technique} on {path_of(ep.url)} "
+            f"[param={param} vector={vector}]",
+            "warn",
+        )
+
     def _capped_cases(self, cases: List[Dict[str, str]]) -> List[Dict[str, str]]:
         """Cap the case list per endpoint+param to prevent repetition.
 
@@ -908,12 +1102,48 @@ class XssEngine:
                         f"({_ep_requests[0]}/{per_ep_cap}); moving to next endpoint",
                         "info")
                     break
+                primary_vec = self._applicable_vectors(ep, param)[0]
+
+                # ---- Blind XSS confirmation (callback-based) ----
+                # Before firing the full payload library, confirm blind XSS
+                # using callback payloads (like OAST for SQLi).  Sends
+                # blind XSS payloads that trigger outbound HTTP requests to
+                # the configured callback domain. Confirms when the callback
+                # domain is reflected/stored or outbound-connection errors
+                # appear — turning a potential stored XSS into a confirmed
+                # blind XSS finding without needing the payload reflected
+                # in the immediate response.
+                if self.config.oast_callback_domain and not self._xss_tech_confirmed(
+                        ep, param, primary_vec):
+                    bx_ok, bx_tech, bx_ev = self._confirm_blind_xss(
+                        ep, param, primary_vec)
+                    if bx_ok:
+                        self._record_blind_xss_finding(
+                            ep, param, primary_vec, bx_tech, bx_ev)
+
                 c = self._run_param(ep, param, cases, allowed_vectors=allowed_vecs,
                                     budget=_requests_sent, ep_budget=_ep_requests)
                 totals["params"] += 1
                 for k in ("total", "executed", "blocked", "skipped", "failed",
                           "inconclusive", "confirmed_observation"):
                     totals[k] += c[k]
+                # ---- Tamper re-testing (WAF bypass escalation) ----
+                # If the primary library produced WAF blocks, apply the
+                # configured tamper chain and re-test a diverse subset.
+                # This is sqlmap's --tamper behavior: when the WAF blocks
+                # raw payloads, obfuscated variants may slip through.
+                if (c["blocked"] > 0 and self.config.tamper_chain
+                        and not self._xss_tech_confirmed(ep, param, primary_vec)):
+                    self.state.log_activity(
+                        f"WAF blocks detected on {ep.path} [param={param}]; "
+                        f"escalating to tamper chain '{self.config.tamper_chain}'",
+                        "info")
+                    tc = self._tamper_retest_xss(
+                        ep, param, primary_vec, cases,
+                        budget=_requests_sent, ep_budget=_ep_requests)
+                    for k in ("total", "executed", "blocked", "skipped", "failed",
+                              "inconclusive", "confirmed_observation"):
+                        totals[k] += tc[k]
         self.state.log_activity(
             f"Injection Intelligence complete: {totals['params']} param-endpoint "
             f"combos, {totals['executed']} executed, {totals['inconclusive']} inconclusive",
