@@ -883,17 +883,17 @@ class SqliEngine:
         per_param = self.config.sqli_cases_per_param or library_size
         cases = SQLI_CASES[:per_param]
         # Apply the per-endpoint-param case cap to eliminate repetition.
-        # When the user set an explicit sqli_cases_per_param, that value is
-        # the effective cap — it takes precedence over the internal cap.
+        # 0 means 'all' (full library) — the web UI default is 100, so 0 is
+        # always a deliberate choice. Honor it exactly: no internal cap.
         cap_per_param = self.config.max_cases_per_endpoint_param
         user_sel = self.config.sqli_cases_per_param
-        if user_sel and user_sel > 0:
-            # User's explicit selection wins — never override it.
-            if len(cases) > user_sel:
+        if user_sel is not None and user_sel >= 0:
+            # User's explicit selection (including 0 = all) wins — never override.
+            if user_sel > 0 and len(cases) > user_sel:
                 cases = cases[:user_sel]
         elif cap_per_param > 0 and len(cases) > cap_per_param:
             cases = cases[:cap_per_param]
-        eff_cap = user_sel if user_sel else cap_per_param
+        eff_cap = user_sel if (user_sel is not None and user_sel >= 0) else cap_per_param
         self.state.log_activity(
             f"SQLi payload library: {len(cases)} cases per endpoint-param "
             f"(user={user_sel or 'full'}, cap={eff_cap})", "info")
@@ -917,7 +917,7 @@ class SqliEngine:
             self.state.log_activity(
                 "test_all_endpoints enabled — global and per-endpoint request "
                 "budgets removed; every endpoint will be tested", "info")
-        elif self.config.sqli_cases_per_param and self.config.sqli_cases_per_param > 0:
+        elif self.config.sqli_cases_per_param is not None and self.config.sqli_cases_per_param >= 0:
             # User explicitly selected a payload count — the default request
             # budgets (5000 global / 500 per-endpoint) would cut the scan
             # short of the user's selection. Remove the caps so the user's
@@ -947,7 +947,7 @@ class SqliEngine:
         # test_all_endpoints removes this cap so every endpoint is fully tested.
         per_ep_cap = 0
         if not self.config.test_all_endpoints:
-            if self.config.sqli_cases_per_param and self.config.sqli_cases_per_param > 0:
+            if self.config.sqli_cases_per_param is not None and self.config.sqli_cases_per_param >= 0:
                 per_ep_cap = 0
                 self.state.log_activity(
                     f"sqli_cases_per_param={self.config.sqli_cases_per_param} "

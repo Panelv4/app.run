@@ -882,9 +882,11 @@ class XssEngine:
         combination.
         """
         # User's explicit selection wins — never override it.
+        # 0 means 'all' (full library) — the web UI default is 100, so 0 is
+        # always a deliberate choice. Honor it exactly: no internal cap.
         user_cap = self.config.xss_cases_per_param
-        if user_cap and user_cap > 0:
-            if len(cases) > user_cap:
+        if user_cap is not None and user_cap >= 0:
+            if user_cap > 0 and len(cases) > user_cap:
                 return cases[:user_cap]
             return cases
         cap = self.config.max_cases_per_endpoint_param
@@ -988,11 +990,12 @@ class XssEngine:
             self.state.log_activity(
                 "test_all_endpoints enabled — global and per-endpoint request "
                 "budgets removed; every endpoint will be tested", "info")
-        elif self.config.xss_cases_per_param and self.config.xss_cases_per_param > 0:
-            # User explicitly selected a payload count — the default request
-            # budgets (5000 global / 500 per-endpoint) would cut the scan
-            # short of the user's selection. Remove the caps so the user's
-            # explicit selection is honored exactly.
+        elif self.config.xss_cases_per_param is not None and self.config.xss_cases_per_param >= 0:
+            # User explicitly set a payload count (0 = full library, >0 =
+            # specific count). The HTML default is 100, so 0 is always a
+            # deliberate 'all' choice. The default request budgets (5000
+            # global / 500 per-endpoint) would cut the scan short — remove
+            # the caps so the user's selection is honored exactly.
             total_budget = 0
             self.state.log_activity(
                 f"xss_cases_per_param={self.config.xss_cases_per_param} "
@@ -1021,7 +1024,7 @@ class XssEngine:
         # test_all_endpoints removes this cap so every endpoint is fully tested.
         per_ep_cap = 0
         if not self.config.test_all_endpoints:
-            if self.config.xss_cases_per_param and self.config.xss_cases_per_param > 0:
+            if self.config.xss_cases_per_param is not None and self.config.xss_cases_per_param >= 0:
                 per_ep_cap = 0
                 self.state.log_activity(
                     f"xss_cases_per_param={self.config.xss_cases_per_param} "

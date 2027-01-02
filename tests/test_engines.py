@@ -1100,3 +1100,46 @@ class ExplicitPayloadCountBudgetTests(unittest.TestCase):
                             "expected budget removal message for explicit count")
         finally:
             server.shutdown()
+
+    def test_xss_zero_means_all_no_internal_cap(self):
+        """xss_cases_per_param=0 (the 'all' sentinel) must not apply the
+        internal max_cases_per_endpoint_param cap or the request budgets."""
+        import threading
+        from http.server import HTTPServer, BaseHTTPRequestHandler
+        from audit_studio.config import ScanConfig
+        from audit_studio.state import ScanState
+        from audit_studio.xss import XssEngine
+        from audit_studio.models import Endpoint
+        from audit_studio.httpclient import ScopedHttpClient
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html")
+                self.end_headers()
+                self.wfile.write(b"<html><body>ok</body></html>")
+            def log_message(self, *a):
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), Handler)
+        port = server.server_address[1]
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            cfg = ScanConfig(target=f"http://127.0.0.1:{port}/",
+                             delay=0.0, timeout=5.0, retries=0,
+                             xss_cases_per_param=0)  # 0 = all
+            state = ScanState(cfg, None)
+            state.client = ScopedHttpClient(cfg)
+            ep = Endpoint(url=f"http://127.0.0.1:{port}/?q=x", method="GET",
+                          params=["q"], forms=[], status=200,
+                          content_type="text/html", classification="app", path="/")
+            engine = XssEngine(state, cfg)
+            # _capped_cases should return the FULL library (no 300 cap)
+            from audit_studio.payloads import INJECTION_CASES
+            from audit_studio.xss import _select_cases
+            cases = _select_cases(0)
+            capped = engine._capped_cases(cases)
+            self.assertEqual(len(capped), len(cases),
+                            "0 = all must not apply internal max_cases_per_endpoint_param cap")
+        finally:
+            server.shutdown()
