@@ -39,6 +39,7 @@ class SqliEngine:
         self._baselines: Dict[Tuple[str, str, str], Tuple[int, int, str]] = {}
         self._baseline_errors: Dict[Tuple[str, str, str], str] = {}
         self._baseline_elapsed: Dict[Tuple[str, str, str], float] = {}
+        self._modsec_escalated = False
 
     # ------------------------------------------------------------------ #
     # Fuzz vector delivery
@@ -196,6 +197,17 @@ class SqliEngine:
         # false-positive guard (matches sqlmap's WAF-aware behavior).
         _waf = detect_waf(resp.body, resp.headers)
         if _waf and not sig_err:
+            # ModSecurity auto-escalation: if ModSecurity is detected and the
+            # user has not set an explicit tamper chain, automatically switch
+            # to the ModSecurity bypass chain. This prevents wasting requests
+            # on payloads ModSecurity will block — the engine immediately
+            # crafts ModSecurity-specific bypass payloads instead.
+            if _waf == "modsecurity" and not self.config.tamper_chain:
+                self._modsec_escalated = True
+                self.state.log_activity(
+                    f"ModSecurity detected on {ep.path} [param={param}]; "
+                    "auto-escalating to modsec_full bypass chain", "info")
+                self.config.tamper_chain = "modsec_full"
             counters["blocked"] += 1
             self.state.add_sqli(self._obs(
                 ep, param, case, "executed", vector=vector, executed=True,

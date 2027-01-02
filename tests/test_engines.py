@@ -1143,3 +1143,103 @@ class ExplicitPayloadCountBudgetTests(unittest.TestCase):
                             "0 = all must not apply internal max_cases_per_endpoint_param cap")
         finally:
             server.shutdown()
+
+
+class ModSecurityBypassTests(unittest.TestCase):
+    """Tests for ModSecurity-specific bypass transforms and auto-escalation."""
+
+    def test_modsec_chains_available(self):
+        from audit_studio.tamper import all_chain_names
+        chains = all_chain_names()
+        for required in ("modsec_case_comment", "modsec_full",
+                         "modsec_encode_split", "modsec_maximum"):
+            self.assertIn(required, chains)
+
+    def test_modsec_case_bypass(self):
+        from audit_studio.tamper import apply_tamper
+        result = apply_tamper("SELECT NULL--", "modsec_case_bypass")
+        # Should alternate case: SeLeCt or similar
+        self.assertIn("e", result)
+        self.assertIn("L", result)
+        self.assertNotEqual(result, "SELECT NULL--")
+
+    def test_modsec_comment_split(self):
+        from audit_studio.tamper import apply_tamper
+        result = apply_tamper("SELECT NULL--", "modsec_comment_split")
+        self.assertIn("/**/", result)
+        # Keyword should be split
+        self.assertNotIn("SELECT", result)
+
+    def test_modsec_version_comment(self):
+        from audit_studio.tamper import apply_tamper
+        result = apply_tamper("OR 1=1", "modsec_version_comment")
+        self.assertIn("/*!50000", result)
+
+    def test_modsec_full_chain_on_html(self):
+        from audit_studio.tamper import apply_chain
+        result = apply_chain("<script>alert(1)</script>", "modsec_full")
+        # Should have comment split in tag and case variation
+        self.assertIn("/**/", result)
+        self.assertNotEqual(result, "<script>alert(1)</script>")
+
+    def test_select_modsec_chain(self):
+        from audit_studio.tamper import select_modsec_chain
+        self.assertEqual(select_modsec_chain(), "modsec_full")
+
+
+class AdaptivePayloadTests(unittest.TestCase):
+    """Tests for adaptive payload generation based on observed filtering."""
+
+    def test_detect_lt_stripping(self):
+        from audit_studio.tamper import detect_filtering
+        payload = "<script>alert('xss0001')</script>"
+        reflected = "script>alert('xss0001')/script"  # < stripped
+        obs = detect_filtering(payload, reflected)
+        self.assertIn("<", obs["stripped_chars"])
+
+    def test_detect_quote_escaping(self):
+        from audit_studio.tamper import detect_filtering
+        payload = "' OR '1'='1"
+        reflected = "&#39; OR &#39;1&#39;&#39;1"
+        obs = detect_filtering(payload, reflected)
+        self.assertIn("'", obs["escaped_chars"])
+
+    def test_detect_space_stripping(self):
+        from audit_studio.tamper import detect_filtering
+        payload = "1 AND 1=1--"
+        reflected = "1AND1=1--"
+        obs = detect_filtering(payload, reflected)
+        self.assertIn(" ", obs["stripped_chars"])
+
+    def test_adapt_double_lt(self):
+        from audit_studio.tamper import detect_filtering, adapt_payload
+        payload = "<script>alert('xss0001')</script>"
+        reflected = "script>alert('xss0001')/script"
+        obs = detect_filtering(payload, reflected)
+        adapted = adapt_payload(payload, obs)
+        # Should double < characters
+        self.assertIn("<<", adapted)
+
+    def test_adapt_space_to_tab(self):
+        from audit_studio.tamper import detect_filtering, adapt_payload
+        payload = "1 AND 1=1--"
+        reflected = "1AND1=1--"
+        obs = detect_filtering(payload, reflected)
+        adapted = adapt_payload(payload, obs)
+        self.assertIn("\t", adapted)
+
+    def test_generate_adaptive_variants(self):
+        from audit_studio.tamper import generate_adaptive_variants
+        payload = "<script>alert('xss0001')</script>"
+        reflected = "script>alert('xss0001')/script"
+        variants = generate_adaptive_variants(payload, reflected)
+        self.assertGreater(len(variants), 1, "should generate adaptive variants")
+        # Original should be first
+        self.assertEqual(variants[0], payload)
+
+    def test_no_adaptation_when_clean(self):
+        from audit_studio.tamper import generate_adaptive_variants
+        payload = "<script>alert('xss0001')</script>"
+        reflected = "<script>alert('xss0001')</script>"  # no filtering
+        variants = generate_adaptive_variants(payload, reflected)
+        self.assertEqual(len(variants), 1, "no adaptation needed when clean")

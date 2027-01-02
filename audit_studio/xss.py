@@ -118,6 +118,7 @@ class XssEngine:
         self.state = state
         self.config = config
         self._counter_lock = threading.Lock()
+        self._modsec_escalated = False
 
     # ------------------------------------------------------------------ #
     # Fuzz vector delivery
@@ -398,6 +399,17 @@ class XssEngine:
         from .fingerprint import detect_waf
         _waf = detect_waf(resp.body, resp.headers)
         if _waf:
+            # ModSecurity auto-escalation: if ModSecurity is detected and the
+            # user has not set an explicit tamper chain, automatically switch
+            # to the ModSecurity bypass chain. This prevents wasting requests
+            # on payloads ModSecurity will block — the engine immediately
+            # crafts ModSecurity-specific bypass payloads instead.
+            if _waf == "modsecurity" and not self.config.tamper_chain:
+                self._modsec_escalated = True
+                self.state.log_activity(
+                    f"ModSecurity detected on {ep.path} [param={param}]; "
+                    "auto-escalating to modsec_full bypass chain", "info")
+                self.config.tamper_chain = "modsec_full"
             with self._counter_lock:
                 counters["blocked"] += 1
             self.state.add_xss(self._obs(ep, param, case, "blocked",
@@ -408,6 +420,44 @@ class XssEngine:
             return
 
         status, reflected, notes = self._reflection_status(case, resp.body, resp.content_type)
+
+        # Adaptive payload generation: if the payload was reflected but
+        # filtered (characters stripped/escaped), generate compensating
+        # variants and test them. This is sqlmap's on-the-fly heuristic
+        # payload modification — if "<" is stripped, double it; if quotes
+        # are escaped, switch quote types; etc. Only applies when the
+        # payload was reflected (marker present) but not confirmed
+        # (filtering detected), so we adapt rather than waste time.
+        if reflected and status in ("executed", "inconclusive") and case["category"] in ("xss", "js_execution", "blind_xss"):
+            from .tamper import generate_adaptive_variants
+            variants = generate_adaptive_variants(
+                case.get("raw_payload", case["payload"]), resp.body)
+            if len(variants) > 1:
+                for variant in variants[1:]:
+                    if self.state.is_cancelled():
+                        break
+                    try:
+                        _lbl2, resp2 = self._send_vector(ep, param, variant, vector)
+                    except Exception:  # noqa: BLE001
+                        continue
+                    if resp2.error and resp2.status == 0:
+                        continue
+                    if detect_waf(resp2.body, resp2.headers):
+                        continue
+                    v_status, v_reflected, v_notes = self._reflection_status(
+                        case, resp2.body, resp2.content_type)
+                    if v_status == "confirmed_observation":
+                        counters["confirmed_observation"] += 1
+                        tampered_case = dict(case, payload=variant,
+                                             raw_payload=variant)
+                        tampered_case["name"] = "adaptive:" + variant[:30]
+                        self._record_finding(ep, param, tampered_case, resp2,
+                                             v_notes, vector)
+                        self.state.log_activity(
+                            f"ADAPTIVE: payload adapted for filtering confirmed "
+                            f"XSS on {ep.path} [param={param}]", "warn")
+                        break
+
         with self._counter_lock:
             if status == "confirmed_observation":
                 counters["confirmed_observation"] += 1
