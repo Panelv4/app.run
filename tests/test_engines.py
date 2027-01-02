@@ -1007,3 +1007,96 @@ class XssBlindTamperTests(unittest.TestCase):
         finally:
             server.shutdown()
             server.server_close()
+
+
+class ExplicitPayloadCountBudgetTests(unittest.TestCase):
+    """When the user explicitly sets xss/sqli_cases_per_param, request
+    budgets must be removed so the selected count is fully tested."""
+
+    def test_xss_explicit_count_removes_budget(self):
+        """xss_cases_per_param set explicitly → total_budget and per_ep_cap = 0."""
+        import threading, time
+        from http.server import HTTPServer, BaseHTTPRequestHandler
+        from audit_studio.config import ScanConfig
+        from audit_studio.state import ScanState
+        from audit_studio.xss import XssEngine
+        from audit_studio.models import Endpoint
+        from audit_studio.httpclient import ScopedHttpClient
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html")
+                self.end_headers()
+                self.wfile.write(b"<html><body>ok</body></html>")
+            def log_message(self, *a):
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), Handler)
+        port = server.server_address[1]
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            cfg = ScanConfig(target=f"http://127.0.0.1:{port}/",
+                             delay=0.0, timeout=5.0, retries=0,
+                             xss_cases_per_param=50)
+            state = ScanState(cfg, None)
+            state.client = ScopedHttpClient(cfg)
+            ep = Endpoint(url=f"http://127.0.0.1:{port}/?q=x", method="GET",
+                          params=["q"], forms=[], status=200,
+                          content_type="text/html", classification="app", path="/")
+            engine = XssEngine(state, cfg)
+            # Verify the engine sets total_budget=0 when explicit count is set
+            engine.state.endpoints = lambda: [ep]
+            # Patch the scan to capture the budget values
+            orig_log = engine.state.log_activity
+            logged = []
+            engine.state.log_activity = lambda msg, level="info": logged.append(msg)
+            engine.scan()
+            budget_msgs = [m for m in logged if "request budgets removed" in m]
+            self.assertTrue(budget_msgs,
+                            "expected budget removal message for explicit count")
+        finally:
+            server.shutdown()
+
+    def test_sqli_explicit_count_removes_budget(self):
+        """sqli_cases_per_param set explicitly → total_budget and per_ep_cap = 0."""
+        import threading, time
+        from http.server import HTTPServer, BaseHTTPRequestHandler
+        from audit_studio.config import ScanConfig
+        from audit_studio.state import ScanState
+        from audit_studio.sqli import SqliEngine
+        from audit_studio.models import Endpoint
+        from audit_studio.httpclient import ScopedHttpClient
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html")
+                self.end_headers()
+                self.wfile.write(b"<html><body>ok</body></html>")
+            def log_message(self, *a):
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), Handler)
+        port = server.server_address[1]
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            cfg = ScanConfig(target=f"http://127.0.0.1:{port}/",
+                             delay=0.0, timeout=5.0, retries=0,
+                             sqli_cases_per_param=50)
+            state = ScanState(cfg, None)
+            state.client = ScopedHttpClient(cfg)
+            ep = Endpoint(url=f"http://127.0.0.1:{port}/?q=x", method="GET",
+                          params=["q"], forms=[], status=200,
+                          content_type="text/html", classification="app", path="/")
+            engine = SqliEngine(state, cfg)
+            engine.state.endpoints = lambda: [ep]
+            orig_log = engine.state.log_activity
+            logged = []
+            engine.state.log_activity = lambda msg, level="info": logged.append(msg)
+            engine.scan()
+            budget_msgs = [m for m in logged if "request budgets removed" in m]
+            self.assertTrue(budget_msgs,
+                            "expected budget removal message for explicit count")
+        finally:
+            server.shutdown()

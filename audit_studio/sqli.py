@@ -917,6 +917,16 @@ class SqliEngine:
             self.state.log_activity(
                 "test_all_endpoints enabled — global and per-endpoint request "
                 "budgets removed; every endpoint will be tested", "info")
+        elif self.config.sqli_cases_per_param and self.config.sqli_cases_per_param > 0:
+            # User explicitly selected a payload count — the default request
+            # budgets (5000 global / 500 per-endpoint) would cut the scan
+            # short of the user's selection. Remove the caps so the user's
+            # explicit selection is honored exactly.
+            total_budget = 0
+            self.state.log_activity(
+                f"sqli_cases_per_param={self.config.sqli_cases_per_param} "
+                "(explicit selection) — request budgets removed to honor "
+                "the selected payload count", "info")
         else:
             total_budget = self.config.max_total_test_requests
         _sqli_budget = [0]
@@ -935,7 +945,15 @@ class SqliEngine:
         # endpoint (e.g. a misclassified sitemap.xml) can consume the entire
         # global budget while hundreds of other endpoints go untested.
         # test_all_endpoints removes this cap so every endpoint is fully tested.
-        per_ep_cap = 0 if self.config.test_all_endpoints else self.config.max_test_requests_per_endpoint
+        per_ep_cap = 0
+        if not self.config.test_all_endpoints:
+            if self.config.sqli_cases_per_param and self.config.sqli_cases_per_param > 0:
+                per_ep_cap = 0
+                self.state.log_activity(
+                    f"sqli_cases_per_param={self.config.sqli_cases_per_param} "
+                    "(explicit selection) — per-endpoint budget removed", "info")
+            else:
+                per_ep_cap = self.config.max_test_requests_per_endpoint
 
         for ep in own_param_eps + no_param_eps:
             if self.state.is_cancelled():
